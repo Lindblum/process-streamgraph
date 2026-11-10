@@ -61,6 +61,7 @@ namespace ProcessStreamgraph
             treePanel = new ProcessTreePanel { Dock = DockStyle.Fill };
             tree = treePanel.Tree;
             tree.ImageList = icons.SmallImages;
+            icons.SmallIconsLoaded += UpdateRowIcons;
             tree.AfterSelect += (s, e) => { if (!arranging) SetSelected(e.Node?.Tag as ProcInfo); };
             tree.SortChanged += ArrangeTree;
             tree.NetworkAvailable = monitor.NetworkAvailable;
@@ -561,6 +562,17 @@ namespace ProcessStreamgraph
             if (top != null && top.TreeView == tree && tree.TopNode != top) tree.TopNode = top;
             // Only the cells whose text changed; repainting every row each sample was most of the cost.
             tree.RefreshChangedCells();
+        }
+
+        /// <summary>Gives rows that were showing the generic icon their program's own, once it has been fetched.</summary>
+        private void UpdateRowIcons()
+        {
+            foreach (ProcInfo p in monitor.Processes)
+            {
+                if (p.Node == null) continue;
+                int image = icons.GetSmallIndex(p.Path);
+                if (p.Node.ImageIndex != image) p.Node.ImageIndex = p.Node.SelectedImageIndex = image;
+            }
         }
 
         /// <summary>Adds a process's node under its parent in tree view, or at the top level in a sorted list.</summary>

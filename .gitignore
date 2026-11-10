@@ -4,3 +4,10 @@
 # Visual Studio
 .vs/
 *.user
+
+# Build output
+bin/
+obj/
+
+# graphify knowledge graph (generated, rebuild with /graphify . --update)
+graphify-out/
