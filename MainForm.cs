@@ -349,7 +349,7 @@ namespace ProcessStreamgraph
             };
 
             systemBand = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90, Anchor = AnchorStyles.Left };
-            systemBand.Items.AddRange(new object[] { "On top", "At bottom" });
+            systemBand.Items.AddRange(new object[] { "Top", "Bottom" });
             systemBand.SelectedIndex = 0;
             systemBand.SelectedIndexChanged += (s, e) =>
             {

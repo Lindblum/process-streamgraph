@@ -23,6 +23,7 @@ namespace ProcessStreamgraph
         private readonly Dictionary<string, int> smallIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> requested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private int generation;     // bumped when the size changes, so icons fetched at the old one are dropped
+        private readonly Dictionary<int, Image> smallBitmaps = new Dictionary<int, Image>();   // by index, for drawing
 
         private readonly Dictionary<string, Image> large = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
         private readonly Image defaultLarge;
@@ -53,6 +54,8 @@ namespace ProcessStreamgraph
         public void SetSmallSize(int pixels)
         {
             SmallImages.ImageSize = new Size(pixels, pixels);
+            foreach (Image image in smallBitmaps.Values) image.Dispose();
+            smallBitmaps.Clear();
             smallIndex.Clear();
             requested.Clear();
             generation++;
@@ -79,6 +82,18 @@ namespace ProcessStreamgraph
                 work.Add(new KeyValuePair<string, int>(key, generation));
             }
             return GetSmallIndex(null);
+        }
+
+        /// <summary>
+        /// The program's small icon as an image to draw, kept so painting need not copy it out of the
+        /// image list each time; the generic one while its own is being fetched. Call on the UI thread.
+        /// </summary>
+        public Image GetSmallImage(string path)
+        {
+            int index = GetSmallIndex(path);
+            if (!smallBitmaps.TryGetValue(index, out Image image))
+                smallBitmaps[index] = image = SmallImages.Images[index];
+            return image;
         }
 
         private int Add(Icon icon)
@@ -170,6 +185,7 @@ namespace ProcessStreamgraph
             disposed = true;
             work.CompleteAdding();
             arrivals.Dispose();
+            foreach (Image image in smallBitmaps.Values) image.Dispose();
             SmallImages.Dispose();
             foreach (Image image in large.Values)
                 if (image != defaultLarge) image.Dispose();

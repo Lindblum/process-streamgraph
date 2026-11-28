@@ -32,6 +32,7 @@ namespace ProcessStreamgraph
             public ProcInfo Process;
             public double Sum;
             public float Peak;
+            public Image Icon;      // the program's small icon, or null for the system band
         }
 
         private readonly ProcessMonitor monitor;
@@ -110,6 +111,8 @@ namespace ProcessStreamgraph
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                      ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             BackColor = theme.Surface;
+            // Bands show the generic icon until their program's own arrives.
+            icons.SmallIconsLoaded += Rebuild;
         }
 
         public SortMode SortMode
@@ -236,6 +239,7 @@ namespace ProcessStreamgraph
         {
             if (disposing)
             {
+                icons.SmallIconsLoaded -= Rebuild;
                 cache?.Dispose();
                 strip?.Dispose();
                 boldFont?.Dispose();
@@ -313,6 +317,7 @@ namespace ProcessStreamgraph
                     if (v > peak) peak = v;
                 }
                 layers[l].Peak = peak;
+                layers[l].Icon = IsSystemLayer(p) ? null : icons.GetSmallImage(p.Path);
             }
 
             float maxTotal = 0;
@@ -520,24 +525,7 @@ namespace ProcessStreamgraph
             point.X -= pan;
             if (point.X < X(0) || point.X > X(n - 1)) return false;
 
-            // The pair of samples the point lies between, and how far along from the first it is.
-            int i = 0, above = n - 1;
-            while (above - i > 1)
-            {
-                int mid = (i + above) / 2;
-                if (X(mid) <= point.X) i = mid; else above = mid;
-            }
-            float width = X(i + 1) - X(i);
-            float u = width > 0 ? (point.X - X(i)) / width : 0, blend = u;
-            if (smooth)
-            {
-                // Invert the curve's x(t) = 1.5t - 1.5t^2 + t^3, then take its y easing 3t^2 - 2t^3.
-                float t = u;
-                for (int iteration = 0; iteration < 5; iteration++)
-                    t -= (1.5f * t - 1.5f * t * t + t * t * t - u) / (1.5f - 3f * t + 3f * t * t);
-                blend = t * t * (3 - 2 * t);
-            }
-
+            Locate(point.X, out int i, out float u, out float blend);
             float value = (plot.Bottom - point.Y) / pixelsPerUnit;
             float Boundary(int row) => cum[row * n + i] * (1 - blend) + cum[row * n + i + 1] * blend;
             if (value < Boundary(0) || value >= Boundary(layers.Length)) return false;
@@ -550,6 +538,66 @@ namespace ProcessStreamgraph
             layer = low;
             sample = u < 0.5f ? i : i + 1;
             return true;
+        }
+
+        /// <summary>
+        /// The pair of samples i, i + 1 that a layer x lies between, how far along from the first it is,
+        /// and how far the boundaries have moved from the first's values to the second's there.
+        /// </summary>
+        private void Locate(float x, out int i, out float u, out float blend)
+        {
+            i = 0;
+            int above = n - 1;
+            while (above - i > 1)
+            {
+                int mid = (i + above) / 2;
+                if (X(mid) <= x) i = mid; else above = mid;
+            }
+            float width = X(i + 1) - X(i);
+            u = width > 0 ? Math.Max(0, Math.Min(1, (x - X(i)) / width)) : 0;
+            blend = u;
+            if (smooth)
+            {
+                // Invert the curve's x(t) = 1.5t - 1.5t^2 + t^3, then take its y easing 3t^2 - 2t^3.
+                float t = u;
+                for (int iteration = 0; iteration < 5; iteration++)
+                    t -= (1.5f * t - 1.5f * t * t + t * t * t - u) / (1.5f - 3f * t + 3f * t * t);
+                blend = t * t * (3 - 2 * t);
+            }
+        }
+
+        // A boundary row's value at a layer x.
+        private float BoundaryAt(int row, float x)
+        {
+            Locate(x, out int i, out _, out float blend);
+            return cum[row * n + i] * (1 - blend) + cum[row * n + i + 1] * blend;
+        }
+
+        /// <summary>
+        /// Draws each program's icon just inside the plot's right edge, at the bottom of its band, wherever the
+        /// band there is at least as tall as the icon. In screen coordinates, so the icons stay at the
+        /// edge while the layers pan under them, riding up and down with their bands.
+        /// </summary>
+        private void DrawBandIcons(Graphics g)
+        {
+            float right = plot.Right - 4 * DpiScale;
+            InterpolationMode interpolation = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            for (int l = 0; l < layers.Length; l++)
+            {
+                Image icon = layers[l].Icon;
+                if (icon == null) continue;
+                int size = icon.Height;
+                if (layers[l].Peak * pixelsPerUnit < size) continue;
+                // The band's height under the middle of the icon, in layer coordinates.
+                float x = right - size / 2f - pan;
+                if (x < X(0) || x > X(n - 1)) continue;
+                float top = Y(BoundaryAt(l + 1, x)), bottom = Y(BoundaryAt(l, x));
+                if (bottom - top < size) continue;
+                int y = (int)Math.Round(bottom - size);
+                g.DrawImage(icon, new Rectangle((int)Math.Round(right - size), y, icon.Width, size));
+            }
+            g.InterpolationMode = interpolation;
         }
 
         private int IndexOf(ProcInfo process)
@@ -808,6 +856,8 @@ namespace ProcessStreamgraph
             int hoverLayer = IndexOf(hoverProcess);
             if (hoverLayer >= 0)
                 OutlineLayer(g, hoverLayer, true);
+            g.TranslateTransform(-pan, 0);
+            DrawBandIcons(g);
             g.Restore(plain);
 
             g.SmoothingMode = SmoothingMode.AntiAlias;
