@@ -16,7 +16,7 @@ namespace ProcessStreamgraph
     /// </summary>
     internal sealed class ConnectionsView : UserControl
     {
-        private enum Column { ProcessName, FileName, Pid, Domain, Address, Scope, Safety, Location, Owner, Protocol, Port, Use, Sent, Received, Total, LastActive }
+        private enum Column { ProcessName, FileName, Pid, Domain, Address, Scope, Safety, Location, Owner, Contact, Protocol, Port, Use, Sent, Received, Total, LastActive }
 
         private static readonly int ColumnCount = Enum.GetValues(typeof(Column)).Length;
 
@@ -33,6 +33,7 @@ namespace ProcessStreamgraph
             public string ProcessName = "", FileName = "", PidText = "";    // of the processes that talked to it
             public List<ProcInfo> Processes = new List<ProcInfo>();         // those, by PID; for Show Process
             public string Scope = "", Location = "", Owner = "";
+            public string Contact = "";     // the domain's SOA mailbox, "…" while it is looked up
             public string Use = "", UseOf;   // the likely use, and the host name it was guessed from     // the last two for public addresses, from IpDetails
             public bool DomainGuessed;      // from a reverse lookup rather than the process's own lookup
             public bool Local;              // this computer, the local network or multicast: nothing to rate
@@ -44,8 +45,15 @@ namespace ProcessStreamgraph
 
         private int? pidFilter;             // null for every process
         private ProcInfo target;            // the process the filter names, as of the last refill; null for none or all
-        private readonly TextBox pidBox;
-        private readonly Timer filterDelay;  // applies the PID once typing pauses
+        private readonly ComboBox processBox;
+
+        /// <summary>A process the filter offers, or every process when the PID is null.</summary>
+        private sealed class ProcessChoice
+        {
+            public int? Pid;
+            public string Label;
+            public override string ToString() => Label;
+        }
         private readonly ProcessMonitor monitor;
         private readonly SafetyService safety;
         private Theme theme;
@@ -56,7 +64,7 @@ namespace ProcessStreamgraph
         private readonly CheckBox includeHelpers;
         private readonly Timer timer;
         private readonly ContextMenuStrip menu;
-        private readonly ToolStripMenuItem copyValue, copyRows, copyAll, showProcess, openLocation, safetyReport;
+        private readonly ToolStripMenuItem copyValue, copyRows, copyAll, showProcess, openLocation, safetyReport, showPackets;
         private HeaderFiller headerFiller;
         private ListViewItem hotItem;   // row under the mouse
         private readonly ToolTip safetyTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 100 };
@@ -88,29 +96,16 @@ namespace ProcessStreamgraph
             Font = font;
             AutoScaleMode = AutoScaleMode.None;
 
-            // The PID filter: empty for every process's connections, or one process's (and its helpers').
-            pidBox = new TextBox { Width = S(80), Anchor = AnchorStyles.Left, Margin = new Padding(S(3), S(3), S(10), S(3)) };
-            filterDelay = new Timer { Interval = 400 };
-            filterDelay.Tick += (s, e) => ApplyFilter();
-            pidBox.TextChanged += (s, e) =>
-            {
-                filterDelay.Stop();
-                filterDelay.Start();
-            };
-            pidBox.KeyDown += (s, e) =>
-            {
-                if (e.KeyCode == Keys.Enter) ApplyFilter();
-                else if (e.KeyCode == Keys.Escape) pidBox.Clear();
-                else return;
-                e.Handled = e.SuppressKeyPress = true;
-            };
-            // Placeholder text, shown while the box is empty.
-            pidBox.HandleCreated += (s, e) => SendMessage(pidBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "All processes");
+            // The process filter: every process's connections, or one process's (and its helpers').
+            // Its list is made afresh each time it opens, since processes come and go.
+            processBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(280), MaxDropDownItems = 25, Anchor = AnchorStyles.Left, Margin = new Padding(S(3), S(3), S(10), S(3)) };
+            processBox.DropDown += (s, e) => FillProcessChoices();
+            processBox.SelectionChangeCommitted += (s, e) => SetFilter((processBox.SelectedItem as ProcessChoice)?.Pid);
             subtitle = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, S(4), S(16), 0) };
             includeHelpers = new CheckBox { AutoSize = true, Checked = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, S(3), 0, 0), Visible = false };
             includeHelpers.CheckedChanged += (s, e) => Restart();
             var top = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Dock = DockStyle.Top, Padding = new Padding(S(14), S(8), S(14), 0) };
-            top.Controls.AddRange(new Control[] { new Label { Text = "PID:", AutoSize = true, Anchor = AnchorStyles.Left }, pidBox, subtitle, includeHelpers });
+            top.Controls.AddRange(new Control[] { new Label { Text = "Process:", AutoSize = true, Anchor = AnchorStyles.Left }, processBox, subtitle, includeHelpers });
 
             note = new Label { AutoSize = true, Dock = DockStyle.Top, Padding = new Padding(S(14), S(6), S(14), S(8)) };
             note.Text = (traced
@@ -122,7 +117,8 @@ namespace ProcessStreamgraph
                   (monitor.Network.NamesAvailable ? "" : " Domains come from reverse lookups, and may name a hosting company rather than the site.")) +
                 " Safety is the most serious finding of the sources under Safety Sources; hover over it for details." +
                 " Location and owners of public addresses come from ipwho.is; the location is approximate, and for a CDN " +
-                "may be the company's headquarters rather than the server.";
+                "may be the company's headquarters rather than the server. SOA Email is the contact in the domain's DNS " +
+                "zone, often its DNS host's rather than the site's.";
 
             list = new WheelListView
             {
@@ -147,6 +143,7 @@ namespace ProcessStreamgraph
             AddColumn("Safety", 100, HorizontalAlignment.Left);
             AddColumn("Location", 180, HorizontalAlignment.Left);
             AddColumn("Owner", 240, HorizontalAlignment.Left);
+            AddColumn("SOA Email", 200, HorizontalAlignment.Left);
             AddColumn("Protocol", 70, HorizontalAlignment.Left);
             AddColumn("Port", 130, HorizontalAlignment.Left);
             AddColumn("Likely Use", 190, HorizontalAlignment.Left);
@@ -238,7 +235,8 @@ namespace ProcessStreamgraph
                 if (openLocation.DropDownItems.Count == 0) OpenLocation(openLocation.Tag as string);
             };
             safetyReport = new ToolStripMenuItem("Safety Report…", null, (s, e) => ShowSafetyReport(menuRow));
-            menu.Items.AddRange(new ToolStripItem[] { showProcess, openLocation, safetyReport, new ToolStripSeparator(), copyValue, copyRows, copyAll });
+            showPackets = new ToolStripMenuItem("Show Packets", null, (s, e) => { if (menuRow != null) PacketsRequested?.Invoke(menuRow.Endpoint); });
+            menu.Items.AddRange(new ToolStripItem[] { showProcess, openLocation, safetyReport, showPackets, new ToolStripSeparator(), copyValue, copyRows, copyAll });
 
             summary = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(S(4), S(8), S(12), 0) };
             var copy = new Button { Text = "Copy", AutoSize = true, Padding = new Padding(S(6), S(2), S(6), S(2)) };
@@ -296,6 +294,7 @@ namespace ProcessStreamgraph
             timer = new Timer { Interval = 1000 };
             timer.Tick += (s, e) => { if (Visible) Refill(); };
             Refill();
+            FillProcessChoices();
             timer.Start();
 
             animation = new Timer { Interval = 15 };
@@ -308,29 +307,81 @@ namespace ProcessStreamgraph
             animation.Start();
         }
 
-        private const int EM_SETCUEBANNER = 0x1501;
-
-        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
-
         /// <summary>Raised by Show Process in a row's menu, with the process to show in the Processes tab.</summary>
         public event Action<ProcInfo> ProcessRequested;
 
-        /// <summary>Shows one process's connections, by putting its PID in the filter.</summary>
+        /// <summary>Raised by Show Packets in a row's menu, with the connection to show in the Packets tab.</summary>
+        public event Action<Endpoint> PacketsRequested;
+
+        /// <summary>Shows one process's connections, by choosing it in the filter.</summary>
         public void ShowProcess(ProcInfo process)
         {
-            pidBox.Text = process.Pid.ToString(CultureInfo.InvariantCulture);
-            ApplyFilter();
+            SetFilter(process.Pid);
+            FillProcessChoices();
         }
 
-        // Takes up the PID in the box; anything that is not a number counts as empty.
-        private void ApplyFilter()
+        private void SetFilter(int? pid)
         {
-            filterDelay.Stop();
-            int? pid = int.TryParse(pidBox.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int value) ? value : (int?)null;
             if (pid == pidFilter) return;
             pidFilter = pid;
             Restart();
+        }
+
+        /// <summary>
+        /// The processes to choose from, by name: every one with connections, and the program each
+        /// belongs to (the first of a line of same-named processes, as a browser's main process above
+        /// its network service), which with Include helpers shows them all. The one chosen stays
+        /// listed even when it has no connections or has exited.
+        /// </summary>
+        private void FillProcessChoices()
+        {
+            var byPid = new Dictionary<int, ProcInfo>();
+            foreach (ProcInfo p in monitor.Processes)
+                if (!byPid.TryGetValue(p.Pid, out ProcInfo known) || (p.Alive && !known.Alive)) byPid[p.Pid] = p;
+            var talking = new HashSet<int>();
+            if (traced)
+            {
+                foreach (ProcInfo p in byPid.Values)
+                    if (p.Connections != null && p.Connections.Count > 0) talking.Add(p.Pid);
+            }
+            else
+            {
+                var alive = new HashSet<int>(byPid.Values.Where(p => p.Alive).Select(p => p.Pid));
+                foreach (KeyValuePair<int, Connection> entry in ConnectionInfo.TcpConnections(alive)) talking.Add(entry.Key);
+            }
+            var listed = new HashSet<int>(talking);
+            foreach (int pid in talking)
+            {
+                if (!byPid.TryGetValue(pid, out ProcInfo p)) continue;
+                // Up through parents running the same program; a parent must have started first, as PIDs are reused.
+                for (int depth = 0; depth < 32; depth++)
+                {
+                    if (!byPid.TryGetValue(p.ParentPid, out ProcInfo parent) || parent == p || parent.CreateTime > p.CreateTime ||
+                        !string.Equals(parent.Name, p.Name, StringComparison.OrdinalIgnoreCase)) break;
+                    listed.Add(parent.Pid);
+                    p = parent;
+                }
+            }
+            if (pidFilter.HasValue) listed.Add(pidFilter.Value);
+
+            var choices = new List<ProcessChoice> { new ProcessChoice { Label = "All processes" } };
+            foreach (int pid in listed.OrderBy(pid => byPid.TryGetValue(pid, out ProcInfo p) ? p.DisplayName : "", StringComparer.CurrentCultureIgnoreCase).ThenBy(pid => pid))
+            {
+                string label = byPid.TryGetValue(pid, out ProcInfo p)
+                    ? p.DisplayName + "  (" + pid.ToString(CultureInfo.InvariantCulture) + ")" + (p.Alive ? "" : "  ·  exited")
+                    : "PID " + pid.ToString(CultureInfo.InvariantCulture);
+                choices.Add(new ProcessChoice { Pid = pid, Label = label });
+            }
+            processBox.BeginUpdate();
+            processBox.Items.Clear();
+            processBox.Items.AddRange(choices.ToArray());
+            processBox.SelectedItem = choices.First(c => c.Pid == pidFilter);
+            processBox.EndUpdate();
+            using (Graphics g = processBox.CreateGraphics())
+            {
+                int widest = choices.Max(c => TextRenderer.MeasureText(g, c.Label, processBox.Font).Width);
+                processBox.DropDownWidth = Math.Max(processBox.Width, Math.Min(widest + S(30), S(600)));
+            }
         }
 
         /// <summary>Starts the list and graph afresh, with nothing selected, as when the filter changes.</summary>
@@ -365,7 +416,7 @@ namespace ProcessStreamgraph
             timeBar.BackColor = timeSpan.BackColor = theme.Control;
             timeBar.ForeColor = theme.ControlText;
             // The standard combo box ignores colours, so the dark theme uses the flat one, as in the toolbar.
-            foreach (ComboBox box in new[] { layerSort, graphed })
+            foreach (ComboBox box in new[] { processBox, layerSort, graphed })
             {
                 box.FlatStyle = theme.IsDark ? FlatStyle.Flat : FlatStyle.Standard;
                 box.BackColor = theme.IsDark ? theme.InactiveSelection : theme.Window;
@@ -607,7 +658,6 @@ namespace ProcessStreamgraph
                 Favicons.Loaded -= OnFaviconLoaded;
                 timer.Dispose();
                 animation.Dispose();
-                filterDelay.Dispose();
                 menu.Dispose();
                 columnMenu?.Dispose();
                 safetyTip.Dispose();
@@ -774,9 +824,12 @@ namespace ProcessStreamgraph
         {
             if (IsDisposed) return;
             List<ProcInfo> members = Members(out int helpers);
-            subtitle.Text = pidFilter == null ? "Connections of every process"
-                : target == null ? "No process has PID " + pidFilter
-                : target.DisplayName + (target.DisplayName != target.Name ? "  ·  " + target.Name : "") + (target.Alive ? "" : "  ·  exited");
+            // The program's file when its name says something else, since the dropdown names the process already.
+            string file = target != null && target.DisplayName != target.Name ? target.Name : "";
+            subtitle.Text = pidFilter == null ? ""
+                : target == null ? "No process has PID " + pidFilter + " any more"
+                : target.Alive ? file
+                : file + (file != "" ? "  ·  " : "") + "exited";
             includeHelpers.Visible = helpers > 0;
             includeHelpers.Text = $"Include its {helpers} helper process{(helpers == 1 ? "" : "es")} (in Chromium-based programs, the network service does the talking)";
 
@@ -859,6 +912,7 @@ namespace ProcessStreamgraph
                     row.Use = row.Local ? ConnectionInfo.PortName(row.Endpoint.Port, row.Endpoint.Udp) ?? "" : ServiceGuess.Describe(row.Domain, row.Endpoint.Port, row.Endpoint.Udp);
                 }
                 FillDetails(row, lookUp);
+                row.Contact = row.Local || row.Domain == "" ? "" : SoaContacts.Get(row.Domain) ?? "…";
                 Show(row);
             }
             list.Sort();
@@ -979,6 +1033,7 @@ namespace ProcessStreamgraph
             Set(item, Column.Scope, row.Scope);
             Set(item, Column.Location, row.Location);
             Set(item, Column.Owner, row.Owner);
+            Set(item, Column.Contact, row.Contact);
             Set(item, Column.Protocol, row.Protocol);
             Set(item, Column.Port, row.Port);
             Set(item, Column.Use, row.Use + Direction(row));
@@ -1258,6 +1313,7 @@ namespace ProcessStreamgraph
                     case Column.Scope: result = string.CompareOrdinal(a.Scope, b.Scope); break;
                     case Column.Location: result = CompareText(a.Location, b.Location); break;
                     case Column.Owner: result = CompareText(a.Owner, b.Owner); break;
+                    case Column.Contact: result = CompareText(a.Contact, b.Contact); break;
                     case Column.Protocol: result = string.CompareOrdinal(a.Protocol, b.Protocol); break;
                     case Column.Port: result = a.Endpoint.Port.CompareTo(b.Endpoint.Port); break;
                     case Column.Use: result = CompareText(a.Use, b.Use); break;

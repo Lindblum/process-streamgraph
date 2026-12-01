@@ -20,8 +20,9 @@ namespace ProcessStreamgraph
         private readonly Panel graphFiller;
         private readonly SplitContainer split;
         private readonly TabStrip tabs;
-        private readonly Panel processesPage, connectionsPage;
+        private readonly Panel processesPage, connectionsPage, packetsPage;
         private ConnectionsView connectionsView;    // made when its tab is first shown
+        private PacketsView packetsView;            // likewise
         private readonly Timer timer;
         private readonly Timer animation;      // pans the graphs between samples
         private Control toolbar;
@@ -150,10 +151,12 @@ namespace ProcessStreamgraph
             processesPage = new Panel { Dock = DockStyle.Fill };
             processesPage.Controls.Add(split);
             connectionsPage = new Panel { Dock = DockStyle.Fill, Visible = false };
-            tabs = new TabStrip("Processes", "Connections");
+            packetsPage = new Panel { Dock = DockStyle.Fill, Visible = false };
+            tabs = new TabStrip("Processes", "Connections", "Packets");
             tabs.SelectedChanged += ShowTab;
             Controls.Add(processesPage);
             Controls.Add(connectionsPage);
+            Controls.Add(packetsPage);
             Controls.Add(tabs);
             Controls.Add(toolbar = BuildToolbar());
             split.SplitterDistance = TreeWidth;
@@ -464,8 +467,9 @@ namespace ProcessStreamgraph
             }
             split.BackColor = theme.Control;
             tabs.Theme = theme;
-            processesPage.BackColor = connectionsPage.BackColor = theme.Control;
+            processesPage.BackColor = connectionsPage.BackColor = packetsPage.BackColor = theme.Control;
             connectionsView?.ApplyTheme(theme);
+            packetsView?.ApplyTheme(theme);
             graphs.BackColor = theme.Border;
             graphFiller.BackColor = theme.Surface;
             graphScroll.BackColor = theme.Surface;
@@ -669,6 +673,11 @@ namespace ProcessStreamgraph
         private void ShowTab()
         {
             bool connections = tabs.SelectedIndex == 1;
+            if (tabs.SelectedIndex == 2 && packetsView == null)
+            {
+                packetsView = new PacketsView(monitor, theme, DeviceDpi, tree.Font, RestartElevated) { Dock = DockStyle.Fill };
+                packetsPage.Controls.Add(packetsView);
+            }
             if (connections && connectionsView == null)
             {
                 // Made only now, when the window has been scaled for its monitor, since its sizes are worked out from that.
@@ -678,11 +687,18 @@ namespace ProcessStreamgraph
                     tabs.SelectedIndex = 0;
                     SelectInTree(process);
                 };
+                connectionsView.PacketsRequested += endpoint =>
+                {
+                    tabs.SelectedIndex = 2;
+                    packetsView.ShowConnection(endpoint);
+                };
                 connectionsPage.Controls.Add(connectionsView);
             }
             // The page shown first, so the switch never shows an empty window.
-            (connections ? connectionsPage : processesPage).Visible = true;
-            (connections ? processesPage : connectionsPage).Visible = false;
+            Panel[] pages = { processesPage, connectionsPage, packetsPage };
+            pages[tabs.SelectedIndex].Visible = true;
+            for (int i = 0; i < pages.Length; i++)
+                if (i != tabs.SelectedIndex) pages[i].Visible = false;
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)

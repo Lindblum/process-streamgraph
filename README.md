@@ -11,7 +11,8 @@ A Windows process monitor that draws CPU, memory, GPU and network use as stacked
 - **Task Manager–consistent totals.** A striped band shows what no process is charged for (interrupts and DPCs for CPU, kernel and shared memory for memory), so the totals match Task Manager.
 - **Process tree** with details for each process: services hosted, window titles, working folders, and the role of browser helper processes.
 - **Safety ratings** for programs and the network hosts they talk to, from configurable online sources.
-- **Connections tab** shows the remote hosts every process exchanges data with, or one process when filtered by PID, with each address's location and owner, the port, a guess at what the connection is for (the service or API behind the host name), and a streamgraph of the data rates by host.
+- **Connections tab** shows the remote hosts every process exchanges data with, or those of one process chosen from a dropdown, with each address's location and owner, the contact email in the domain's DNS (SOA) record, the port, a guess at what the connection is for (the service or API behind the host name), and a streamgraph of the data rates by host.
+- **Packets tab** captures the packets of one chosen connection while capturing is switched on (choose it there, or with Show Packets in the Connections tab), in a table beside the selected packet's decoded headers (IP, TCP or UDP, and TLS, HTTP, DNS and QUIC above them) and its contents as text and hex. The table can show both directions or only sent or received packets, and gives the path of plain HTTP requests. Captures save as .pcap files for Wireshark. Encrypted traffic shows only its unencrypted parts, such as the site name in the TLS handshake. It uses Windows' own raw-socket capture, so there is no driver to install; if only sent packets appear, allow the program through Windows Firewall.
 - **File in Use** finds the processes holding a file or folder open when Windows won't delete it.
 - Light and dark themes, a time span slider, resizable and collapsible graphs.
 
@@ -19,6 +20,7 @@ A Windows process monitor that draws CPU, memory, GPU and network use as stacked
 
 - Windows 10 or 11 with .NET Framework 4.7.2 or later.
 - Per-process network traffic needs administrator rights. Without them, the Connections tab lists open TCP connections only.
+- Capturing packets needs administrator rights too.
 
 ## Building
 
