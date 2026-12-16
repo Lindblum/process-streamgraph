@@ -258,9 +258,10 @@ namespace ProcessStreamgraph
             timeBar = BuildTimeBar(out timeSpan);
 
             var listFrame = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(14), 0, 0, 0) };
-            listFrame.Controls.Add(list);
+            // The program's own scroll bars, the same as everywhere, in place of the list's.
+            listFrame.Controls.Add(new ScrollFrame(list) { Dock = DockStyle.Fill });
             // The list on the left, and on the right the graph with its time span bar.
-            split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = S(6) };
+            split = new ThemedSplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical };
             split.Panel1.Controls.Add(listFrame);
             split.Panel2.Controls.Add(graph);
             split.Panel2.Controls.Add(timeBar);

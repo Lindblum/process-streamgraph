@@ -156,8 +156,14 @@ namespace ProcessStreamgraph
         /// <summary>Height of the heading line, which is all a collapsed graph needs.</summary>
         public int HeadingHeight => (int)(Font.Height + 16 * DpiScale);
 
-        // The strip along the bottom edge that resizes the graph; an open graph's time labels sit above it.
-        private bool OnResizeEdge(int y) => !collapsed && y >= Height - (int)(6 * DpiScale);
+        // The divider along the bottom edge that resizes the graph; an open graph's time labels sit above it.
+        private int DividerHeight => collapsed ? 0 : (int)Math.Round(Divider.ThicknessAt96 * DpiScale);
+
+        private Rectangle DividerBounds => new Rectangle(0, Height - DividerHeight, Width, DividerHeight);
+
+        private bool OnResizeEdge(int y) => !collapsed && y >= Height - DividerHeight;
+
+        private bool edgeHover;     // the pointer is over the divider
 
         /// <summary>Length of the time axis, which always ends at the latest sample.</summary>
         public int VisibleSeconds
@@ -253,7 +259,7 @@ namespace ProcessStreamgraph
         {
             float s = DpiScale;
             int fontHeight = Font.Height;
-            plot = RectangleF.FromLTRB(66 * s, fontHeight + 16 * s, Width - 14 * s, Height - fontHeight - 10 * s);
+            plot = RectangleF.FromLTRB(66 * s, fontHeight + 16 * s, Width - 14 * s, Height - DividerHeight - fontHeight - 7 * s);
         }
 
         private void BuildModel()
@@ -842,6 +848,13 @@ namespace ProcessStreamgraph
             // Only the invalid part of the cached heading and axes; while panning that is just the plot.
             Rectangle clip = Rectangle.Intersect(e.ClipRectangle, new Rectangle(0, 0, cache.Width, cache.Height));
             g.DrawImage(cache, clip, clip, GraphicsUnit.Pixel);
+            if (DividerHeight > 0 && clip.IntersectsWith(DividerBounds))
+            {
+                // Only a top edge: the rule above the next graph is the bottom one.
+                Divider.Paint(g, DividerBounds, true,
+                    dragStartY >= 0 ? Divider.State.Dragging : edgeHover ? Divider.State.Hover : Divider.State.Normal,
+                    theme, DpiScale, true, false);
+            }
             if (!HasPlot || strip == null) return;
 
             // Whole-pixel shifts keep the strip crisp; the layer coordinates follow with the same offset.
@@ -1003,7 +1016,13 @@ namespace ProcessStreamgraph
                 hoverProcess = null;
             }
             bool overToggle = mouseInside && mouse.Y < HeadingHeight;
-            Cursor = dragStartY >= 0 || (mouseInside && OnResizeEdge(mouse.Y)) ? Cursors.SizeNS
+            bool overEdge = mouseInside && OnResizeEdge(mouse.Y);
+            if (overEdge != edgeHover)
+            {
+                edgeHover = overEdge;
+                Invalidate(DividerBounds);
+            }
+            Cursor = dragStartY >= 0 || overEdge ? Cursors.SizeNS
                 : hoverProcess != null || overToggle || (CanElevate && !collapsed) ? Cursors.Hand
                 : Cursors.Default;
         }
@@ -1028,19 +1047,31 @@ namespace ProcessStreamgraph
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            dragStartY = -1;
+            EndEdgeDrag();
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
             base.OnMouseCaptureChanged(e);
-            dragStartY = -1;    // the drag ends however the mouse is let go, even outside the window
+            EndEdgeDrag();      // the drag ends however the mouse is let go, even outside the window
+        }
+
+        private void EndEdgeDrag()
+        {
+            if (dragStartY < 0) return;
+            dragStartY = -1;
+            Invalidate(DividerBounds);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
             mouseInside = false;
+            if (edgeHover)
+            {
+                edgeHover = false;
+                Invalidate(DividerBounds);
+            }
             if (hoverProcess != null)
             {
                 hoverProcess = null;
@@ -1060,6 +1091,7 @@ namespace ProcessStreamgraph
                 }
                 dragStartY = Cursor.Position.Y;
                 dragStartHeight = Height;
+                Invalidate(DividerBounds);
                 return;
             }
             if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;

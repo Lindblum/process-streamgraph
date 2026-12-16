@@ -194,7 +194,8 @@ namespace ProcessStreamgraph
             buttons.Controls.AddRange(new Control[] { close, copy, recheck });
             CancelButton = close;
 
-            Controls.Add(scroller);
+            // The program's own scroll bar, the same as everywhere, in place of the panel's.
+            Controls.Add(new ScrollFrame(scroller, vertical: true, horizontal: false) { Dock = DockStyle.Fill });
             Controls.Add(details);
             Controls.Add(top);
             Controls.Add(buttons);

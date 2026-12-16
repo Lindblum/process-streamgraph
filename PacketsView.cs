@@ -203,9 +203,9 @@ namespace ProcessStreamgraph
                 // Text sizes are worked out for the display the box is on; written again when that changes.
                 b.DpiChangedAfterParent += (s, e) => ShowDetails(true);
             }
-            details = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterWidth = S(6) };
-            details.Panel1.Controls.Add(headers);
-            details.Panel2.Controls.Add(contents);
+            details = new ThemedSplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
+            details.Panel1.Controls.Add(new ScrollFrame(headers) { Dock = DockStyle.Fill });
+            details.Panel2.Controls.Add(new ScrollFrame(contents) { Dock = DockStyle.Fill });
             details.Panel1.Padding = details.Panel2.Padding = new Padding(S(8), S(6), S(6), S(4));
             detailsFrame = new Panel { Dock = DockStyle.Fill };
             detailsFrame.Controls.Add(details);
@@ -226,8 +226,9 @@ namespace ProcessStreamgraph
             buttons.Controls.Add(summary);
 
             var listFrame = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(14), 0, 0, 0) };
-            listFrame.Controls.Add(list);
-            split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = S(6) };
+            // The program's own scroll bars, the same as everywhere, in place of the list's and the boxes'.
+            listFrame.Controls.Add(new ScrollFrame(list) { Dock = DockStyle.Fill });
+            split = new ThemedSplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical };
             split.Panel1.Controls.Add(listFrame);
             split.Panel2.Controls.Add(detailsFrame);
             Controls.Add(split);

@@ -19,17 +19,18 @@ namespace ProcessStreamgraph
     {
         private readonly HeaderRow header;
         // The tree draws its own columns, so it scrolls them sideways itself, by this bar.
-        private readonly HScrollBar scrollBar;
-        private Theme theme = Theme.Light;
+        private readonly ThemedScrollBar scrollBar;
 
         public ProcessTree Tree { get; }
 
         public ProcessTreePanel()
         {
-            Tree = new ProcessTree { Dock = DockStyle.Fill };
+            Tree = new ProcessTree();
+            // Up and down is the tree's own scrolling, shown by the frame's bar in place of the tree's.
+            var frame = new ScrollFrame(Tree, vertical: true, horizontal: false) { Dock = DockStyle.Fill };
             header = new HeaderRow(Tree) { Dock = DockStyle.Top };
-            scrollBar = new HScrollBar { Dock = DockStyle.Bottom, Visible = false };
-            Controls.Add(Tree);
+            scrollBar = new ThemedScrollBar(Orientation.Horizontal) { Dock = DockStyle.Bottom, Visible = false };
+            Controls.Add(frame);
             Controls.Add(header);
             Controls.Add(scrollBar);
             Tree.Resize += (s, e) => { header.Invalidate(); UpdateScrollBar(); };
@@ -42,21 +43,12 @@ namespace ProcessStreamgraph
                 if (scrollBar.Visible && scrollBar.Value != Tree.ScrollX) scrollBar.Value = Tree.ScrollX;
             };
             scrollBar.ValueChanged += (s, e) => Tree.ScrollX = scrollBar.Value;
-            scrollBar.HandleCreated += (s, e) => ApplyScrollBarTheme();
         }
 
         public void ApplyTheme(Theme theme)
         {
-            this.theme = theme;
             header.Theme = theme;
             Tree.Theme = theme;
-            ApplyScrollBarTheme();
-        }
-
-        private void ApplyScrollBarTheme()
-        {
-            if (scrollBar.IsHandleCreated)
-                NativeMethods.SetWindowTheme(scrollBar.Handle, theme.IsDark ? "DarkMode_Explorer" : null, null);
         }
 
         /// <summary>Shows the scroll bar while the columns are wider than the tree, sized to match.</summary>

@@ -17,12 +17,14 @@ namespace ProcessStreamgraph
         private readonly StreamGraphControl[] streamGraphs;
         private readonly TableLayoutPanel graphs;
         private readonly Panel graphScroll;    // scrolls the graphs when they do not all fit at their minimum height
+        private readonly ScrollFrame graphFrame;   // shows the program's scroll bar for it
         private readonly Panel graphFiller;
         private readonly SplitContainer split;
         private readonly TabStrip tabs;
-        private readonly Panel processesPage, connectionsPage, packetsPage;
+        private readonly Panel processesPage, connectionsPage, packetsPage, devicesPage;
         private ConnectionsView connectionsView;    // made when its tab is first shown
         private PacketsView packetsView;            // likewise
+        private DevicesView devicesView;            // likewise
         private readonly Timer timer;
         private readonly Timer animation;      // pans the graphs between samples
         private Control toolbar;
@@ -137,14 +139,14 @@ namespace ProcessStreamgraph
             // when the open graphs need more room than there is.
             graphScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
             graphScroll.Controls.Add(graphs);
-            graphScroll.HandleCreated += (s, e) => ThemeScrollBar();
+            graphFrame = new ScrollFrame(graphScroll, vertical: true, horizontal: false) { Dock = DockStyle.Fill };
             LayoutGraphs();
             FontChanged += (s, e) => LayoutGraphs();
             DpiChanged += (s, e) => LayoutGraphs();
 
-            split = new SplitContainer { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
+            split = new ThemedSplitContainer { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
             split.Panel1.Controls.Add(treePanel);
-            split.Panel2.Controls.Add(graphScroll);
+            split.Panel2.Controls.Add(graphFrame);
             split.Panel2.Controls.Add(timeBar = BuildTimeBar());
 
             // Below the toolbar, a tab for the processes and their graphs, and one for a process's connections.
@@ -152,11 +154,13 @@ namespace ProcessStreamgraph
             processesPage.Controls.Add(split);
             connectionsPage = new Panel { Dock = DockStyle.Fill, Visible = false };
             packetsPage = new Panel { Dock = DockStyle.Fill, Visible = false };
-            tabs = new TabStrip("Processes", "Connections", "Packets");
+            devicesPage = new Panel { Dock = DockStyle.Fill, Visible = false };
+            tabs = new TabStrip("Processes", "Connections", "Packets", "Devices");
             tabs.SelectedChanged += ShowTab;
             Controls.Add(processesPage);
             Controls.Add(connectionsPage);
             Controls.Add(packetsPage);
+            Controls.Add(devicesPage);
             Controls.Add(tabs);
             Controls.Add(toolbar = BuildToolbar());
             split.SplitterDistance = TreeWidth;
@@ -191,11 +195,12 @@ namespace ProcessStreamgraph
             int lines = SystemInformation.MouseWheelScrollLines;
             int pixels = lines > 0 ? delta * lines * Font.Height / 120 : delta * graphScroll.ClientSize.Height / 120;
             graphScroll.AutoScrollPosition = new Point(0, -graphScroll.AutoScrollPosition.Y - pixels);
+            graphFrame.Sync();
             return true;
         }
 
-        // Default width of the tree pane, in 96-DPI units: the shown columns plus the scroll bar.
-        private int TreeWidth => tree.ShownColumnsWidth + 24;
+        // Default width of the tree pane, in 96-DPI units: the shown columns plus the scroll bar and a little room.
+        private int TreeWidth => tree.ShownColumnsWidth + ThemedScrollBar.Thickness(96) + 7;
 
         // The tree pane never takes more than this, so the graphs keep a usable width.
         private int MaxTreePane => split.Width * 3 / 5;
@@ -445,6 +450,7 @@ namespace ProcessStreamgraph
         private void ApplyTheme(Theme theme)
         {
             this.theme = theme;
+            ThemedScrollBar.CurrentTheme = theme;
             BackColor = theme.Control;
             ForeColor = theme.ControlText;
             toolbar.BackColor = theme.Control;
@@ -467,24 +473,20 @@ namespace ProcessStreamgraph
             }
             split.BackColor = theme.Control;
             tabs.Theme = theme;
-            processesPage.BackColor = connectionsPage.BackColor = packetsPage.BackColor = theme.Control;
+            processesPage.BackColor = connectionsPage.BackColor = packetsPage.BackColor = devicesPage.BackColor = theme.Control;
             connectionsView?.ApplyTheme(theme);
             packetsView?.ApplyTheme(theme);
+            devicesView?.ApplyTheme(theme);
             graphs.BackColor = theme.Border;
             graphFiller.BackColor = theme.Surface;
             graphScroll.BackColor = theme.Surface;
             timeBar.BackColor = timeSpan.BackColor = theme.Control;
             timeBar.ForeColor = theme.ControlText;
-            if (graphScroll.IsHandleCreated) ThemeScrollBar();
             treePanel.ApplyTheme(theme);
             foreach (StreamGraphControl graph in streamGraphs) graph.Theme = theme;
             processMenu.Theme = theme;
             if (IsHandleCreated) NativeMethods.SetDarkTitleBar(Handle, theme.IsDark);
         }
-
-        // The stock scroll bar has a dark variant only through the Explorer theme.
-        private void ThemeScrollBar() =>
-            NativeMethods.SetWindowTheme(graphScroll.Handle, theme.IsDark ? "DarkMode_Explorer" : null, null);
 
         private void TakeSample()
         {
@@ -694,8 +696,13 @@ namespace ProcessStreamgraph
                 };
                 connectionsPage.Controls.Add(connectionsView);
             }
+            if (tabs.SelectedIndex == 3 && devicesView == null)
+            {
+                devicesView = new DevicesView(theme, DeviceDpi, tree.Font) { Dock = DockStyle.Fill };
+                devicesPage.Controls.Add(devicesView);
+            }
             // The page shown first, so the switch never shows an empty window.
-            Panel[] pages = { processesPage, connectionsPage, packetsPage };
+            Panel[] pages = { processesPage, connectionsPage, packetsPage, devicesPage };
             pages[tabs.SelectedIndex].Visible = true;
             for (int i = 0; i < pages.Length; i++)
                 if (i != tabs.SelectedIndex) pages[i].Visible = false;

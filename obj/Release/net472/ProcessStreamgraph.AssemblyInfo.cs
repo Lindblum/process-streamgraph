@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("ProcessStreamgraph")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+003525cbcb13c341c8874a2fab58aa0a6caa0afa")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+df1018107e56fdcdc643763c3d68320272336903")]
 [assembly: System.Reflection.AssemblyProductAttribute("ProcessStreamgraph")]
 [assembly: System.Reflection.AssemblyTitleAttribute("ProcessStreamgraph")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

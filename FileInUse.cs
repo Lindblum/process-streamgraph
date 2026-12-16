@@ -344,7 +344,8 @@ namespace ProcessStreamgraph
             buttons.Controls.Add(close, 3, 0);
 
             var listFrame = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(14), 0, S(14), 0) };
-            listFrame.Controls.Add(list);
+            // The program's own scroll bars, the same as everywhere, in place of the list's.
+            listFrame.Controls.Add(new ScrollFrame(list) { Dock = DockStyle.Fill });
             Controls.Add(listFrame);
             Controls.Add(note);
             Controls.Add(top);
