@@ -51,9 +51,12 @@ namespace ProcessStreamgraph
         // row l is the bottom edge of layer l, row l + 1 its top edge.
         private Layer[] layers = new Layer[0];
         private float[] cum = new float[0];
-        private readonly float[] total = new float[ProcessMonitor.HistoryLength];
+        private float[] total = new float[0];
         private int n;
         private long firstSample;
+        private ISampleSource source;           // the samples drawn: the monitor's own, or a coarse tier for long spans
+        private long builtVersion = -1;         // the source's version the model was built from
+        private double span = ProcessMonitor.HistorySeconds;   // seconds across the plot: the time span, or for All the data's
         private double fullScale;               // the value that reads as 100%; 0 when there is none, as for network
         private int visibleSeconds = ProcessMonitor.HistorySeconds;
         private double scaleMax = 1, tickStep = 1;
@@ -80,6 +83,9 @@ namespace ProcessStreamgraph
         private int hoverSample;
 
         public event Action<ProcInfo> ProcessClicked;
+
+        /// <summary>Raised by a click on the memory graph's System &amp; shared band.</summary>
+        public event Action SystemMemoryClicked;
 
         /// <summary>Raised by a right-click on a layer, with the screen position for a menu.</summary>
         public event Action<ProcInfo, Point> ProcessMenuRequested;
@@ -185,9 +191,9 @@ namespace ProcessStreamgraph
 
         // How far behind it may fall before giving up and jumping ahead, e.g. after the computer sleeps.
         // Bounded by the visible span so the strip stays at most twice the plot's width.
-        private double MaxLag => Math.Min(Math.Max(3, 3 * refreshSeconds), visibleSeconds);
+        private double MaxLag => Math.Min(Math.Max(3, 3 * refreshSeconds), span);
 
-        private float PixelsPerSecond => plot.Width / visibleSeconds;
+        private float PixelsPerSecond => (float)(plot.Width / span);
 
         /// <summary>Process whose layer is outlined, normally the one selected in the tree.</summary>
         public ProcInfo Selected
@@ -209,6 +215,23 @@ namespace ProcessStreamgraph
         private bool PercentScale => fullScale > 0;
 
         private Font BoldFont => boldFont ?? (boldFont = new Font(Font, FontStyle.Bold));
+
+        /// <summary>
+        /// After each sample: rebuilds, unless the graph draws from a coarse tier that hasn't changed, when only
+        /// the heading's figures are brought up to date.
+        /// </summary>
+        public void SampleTaken()
+        {
+            if (!IsHandleCreated) return;
+            ISampleSource next = monitor.SourceFor(visibleSeconds);
+            if (next == source && next.BucketSeconds > 0 && next.Version == builtVersion)
+            {
+                RenderCache(false);
+                Invalidate();
+                return;
+            }
+            Rebuild();
+        }
 
         /// <summary>Recomputes the layer stack from the monitor's current history and redraws.</summary>
         public void Rebuild()
@@ -266,11 +289,16 @@ namespace ProcessStreamgraph
         {
             // Every sample inside the time span, widened by how far the display may trail the newest
             // sample, plus one older one so the bands run on to the left edge, where they are clipped.
-            long latest = monitor.SampleIndex;
-            int available = monitor.SampleCount;
-            double now = available > 0 ? monitor.SampleSeconds(latest) : 0;
+            source = monitor.SourceFor(visibleSeconds);
+            builtVersion = source.Version;
+            long latest = source.Latest;
+            int available = (int)Math.Max(0, latest - source.First + 1);
+            // The right edge is the newest sample of all, even when the source's own is older: a coarse
+            // tier's newest is up to a bucket old, and right after a restart may be an earlier run's.
+            double now = Math.Max(available > 0 ? source.Seconds(latest) : 0, monitor.SampleIndex >= 0 ? monitor.SampleSeconds(monitor.SampleIndex) : 0);
+            span = visibleSeconds > 0 ? visibleSeconds : available > 1 ? Math.Max(10, now - source.Seconds(source.First)) : ProcessMonitor.HistorySeconds;
             n = 0;
-            while (n < available && now - monitor.SampleSeconds(latest - n) <= visibleSeconds + MaxLag) n++;
+            while (n < available && now - source.Seconds(latest - n) <= span + MaxLag) n++;
             if (n < available) n++;
             firstSample = latest - n + 1;
             anchorTime = now;
@@ -283,16 +311,16 @@ namespace ProcessStreamgraph
             if (xs.Length < n) xs = new float[n];
             float pixelsPerSecond = PixelsPerSecond;
             for (int i = 0; i < n; i++)
-                xs[i] = plot.Right - (float)(now - monitor.SampleSeconds(firstSample + i)) * pixelsPerSecond;
+                xs[i] = plot.Right - (float)(now - source.Seconds(firstSample + i)) * pixelsPerSecond;
             // Curves are not worth their cost once samples are packed closer than the eye can follow.
             smooth = n < 2 || (xs[n - 1] - xs[0]) / (n - 1) >= 1.5f;
 
             var list = new List<Layer>();
-            foreach (ProcInfo p in monitor.Processes)
+            foreach (ProcInfo p in source.Processes)
             {
-                if (p.LastSample < firstSample) continue;
+                if (IsSystemLayer(p) || !source.HasDataFrom(p, firstSample)) continue;
                 double sum = 0;
-                for (int i = 0; i < n; i++) sum += p.Value(metric, firstSample + i);
+                for (int i = 0; i < n; i++) sum += source.Value(p, metric, firstSample + i);
                 if (sum > 0) list.Add(new Layer { Process = p, Sum = sum });
             }
             list.Sort(CompareLayers);
@@ -303,12 +331,13 @@ namespace ProcessStreamgraph
                 // What no process is charged for sits on top or at the bottom in every order, so the
                 // total covers it: memory in use reaches Task Manager's "In use", CPU adds interrupts and DPCs.
                 double sum = 0;
-                for (int i = 0; i < n; i++) sum += system.Value(metric, firstSample + i);
+                for (int i = 0; i < n; i++) sum += source.Value(system, metric, firstSample + i);
                 if (sum > 0) list.Insert(systemBandAtBottom ? 0 : list.Count, new Layer { Process = system, Sum = sum });
             }
             layers = list.ToArray();
 
             if (cum.Length < (layers.Length + 1) * n) cum = new float[(layers.Length + 1) * n];
+            if (total.Length < n) total = new float[n];
             Array.Clear(total, 0, total.Length);
             for (int l = 0; l < layers.Length; l++)
             {
@@ -317,7 +346,7 @@ namespace ProcessStreamgraph
                 float peak = 0;
                 for (int i = 0; i < n; i++)
                 {
-                    float v = p.Value(metric, firstSample + i);
+                    float v = source.Value(p, metric, firstSample + i);
                     cum[row + i] = v;
                     total[i] += v;
                     if (v > peak) peak = v;
@@ -616,7 +645,10 @@ namespace ProcessStreamgraph
 
         // ---------------------------------------------------------------- rendering
 
-        private void RenderCache()
+        private void RenderCache() => RenderCache(true);
+
+        // The heading and axes, and the layers too unless they are unchanged.
+        private void RenderCache(bool layersToo)
         {
             if (Width <= 0 || Height <= 0) return;
             if (cache == null || cache.Width != Width || cache.Height != Height)
@@ -650,7 +682,7 @@ namespace ProcessStreamgraph
                     }
                 }
             }
-            if (layersShown) RenderStrip();
+            if (layersShown && layersToo) RenderStrip();
         }
 
         /// <summary>
@@ -689,8 +721,13 @@ namespace ProcessStreamgraph
         private void DrawHeading(Graphics g)
         {
             float s = DpiScale;
-            float latest = n > 0 ? total[n - 1] : 0;
-            float system = n > 0 && monitor.SystemLayer(metric) != null ? monitor.SystemLayer(metric).Value(metric, firstSample + n - 1) : 0;
+            // The figures are the latest sample's, whatever the graph draws from.
+            long newest = monitor.SampleIndex;
+            ProcInfo systemLayer = monitor.SystemLayer(metric);
+            float system = newest >= 0 && systemLayer != null ? systemLayer.Value(metric, newest) : 0;
+            float latest = system;
+            if (newest >= 0)
+                foreach (ProcInfo p in monitor.Processes) latest += p.Value(metric, newest);
             string summary;
             if (Unavailable)
                 summary = "";
@@ -739,27 +776,17 @@ namespace ProcessStreamgraph
             {
                 g.SmoothingMode = SmoothingMode.None;
 
-                // Time axis, labelled relative to now: minutes for spans of three minutes and up,
-                // seconds below that.
-                bool inSeconds = visibleSeconds < 180;
-                int step = 60;
-                if (inSeconds)
-                {
-                    foreach (int candidate in new[] { 1, 2, 5, 10, 15, 20, 30, 60 })
-                    {
-                        step = candidate;
-                        if (visibleSeconds / candidate <= 8) break;
-                    }
-                }
-                float pixelsPerSecond = plot.Width / visibleSeconds;
-                for (int t = 0; t <= visibleSeconds; t += step)
+                // Time axis, labelled relative to now, in at most eight round steps of seconds, minutes, hours or days.
+                int step = TimeSpanChoices.Step(span);
+                float pixelsPerSecond = PixelsPerSecond;
+                for (int t = 0; t <= span; t += step)
                 {
                     float x = (float)Math.Round(plot.Right - t * pixelsPerSecond);
                     g.DrawLine(grid, x, plot.Top, x, plot.Bottom);
                     if (t == 0)
                         g.DrawString("now", Font, muted, plot.Right + 2 * s, plot.Bottom + 4 * s, far);
-                    else
-                        g.DrawString(inSeconds ? $"−{t} s" : $"−{t / 60} min", Font, muted, x, plot.Bottom + 4 * s, centered);
+                    else if (x - plot.Left > 12 * s)
+                        g.DrawString(TimeSpanChoices.Label(t, step), Font, muted, x, plot.Bottom + 4 * s, centered);
                 }
 
                 // Value axis, with the zero line at the bottom: a gridline every 10% of the full scale,
@@ -921,13 +948,31 @@ namespace ProcessStreamgraph
         {
             float s = DpiScale;
             long sample = firstSample + hoverSample;
-            string value = Format.Value(metric, process.Value(metric, sample));
-            string when = "  at " + monitor.SampleTime(sample).ToString("T");
+            string value = Format.Value(metric, source.Value(process, metric, sample));
+            DateTime moment = source.Time(sample);
+            string when = "  at " + moment.ToString(moment.Date == DateTime.Today ? "T" : "g") +
+                          (source.BucketSeconds > 0 ? ", averaged over " + TimeSpanChoices.Text((int)source.BucketSeconds) : "");
             string detail = (process.DisplayName != process.Name ? process.Name + "  ·  " : "") + "PID " + process.Pid;
             DateTime? started = process.StartTime;
             if (started.HasValue) detail += "  ·  started " + started.Value.ToString(started.Value.Date == DateTime.Today ? "T" : "g");
-            if (!process.Alive) detail += "  ·  exited";
+            if (process.Logged) detail += "  ·  from an earlier run's log";
+            else if (!process.Alive) detail += "  ·  exited";
             if (IsSystemLayer(process)) detail = process.Details;
+            // Memory no process holds is listed by part, biggest first, at the moment under the pointer.
+            var parts = new List<KeyValuePair<string, string>>();
+            if (IsSystemLayer(process) && metric == Metric.Memory && source.BucketSeconds == 0)
+            {
+                var order = new List<int>();
+                for (int i = 0; i < SystemParts.Count; i++) order.Add(i);
+                SystemMemoryMonitor breakdown = monitor.SystemBreakdown;
+                order.Sort((a, b) => breakdown.Value((SystemPart)b, sample).CompareTo(breakdown.Value((SystemPart)a, sample)));
+                foreach (int i in order)
+                {
+                    float megabytes = breakdown.Value((SystemPart)i, sample);
+                    if (megabytes > 0) parts.Add(new KeyValuePair<string, string>(SystemParts.Names[i], Format.Memory(megabytes)));
+                }
+                detail = "Click for the breakdown and what has grown";
+            }
 
             Image icon = hoverIcon;
             float iconSize = 32 * s, pad = 10 * s, gap = 10 * s, key = 4 * s;
@@ -941,8 +986,16 @@ namespace ProcessStreamgraph
             SizeF whenSize = g.MeasureString(when, Font);
             SizeF detailSize = g.MeasureString(detail, Font);
             float textWidth = Math.Max(nameSize.Width, Math.Max(valueSize.Width + whenSize.Width, detailSize.Width));
+            float partGap = 16 * s, partNames = 0, partValues = 0;
+            foreach (KeyValuePair<string, string> part in parts)
+            {
+                partNames = Math.Max(partNames, g.MeasureString(part.Key, Font).Width);
+                partValues = Math.Max(partValues, g.MeasureString(part.Value, Font).Width);
+            }
+            if (parts.Count > 0) textWidth = Math.Max(textWidth, partNames + partGap + partValues);
+            int lines = 3 + parts.Count + (parts.Count > 0 ? 1 : 0);     // a blank line before the parts
             float width = key + pad + iconSize + gap + textWidth + pad;
-            float height = pad + Math.Max(iconSize, lineHeight * 3) + pad;
+            float height = pad + Math.Max(iconSize, lineHeight * lines) + pad;
 
             // Beside the pointer, flipped to whichever side keeps it inside the control.
             float offset = 16 * s;
@@ -971,20 +1024,29 @@ namespace ProcessStreamgraph
                 g.Restore(state);
                 g.DrawPath(border, box);
 
-                float iconTop = top + (height - iconSize) / 2;
+                float iconTop = parts.Count > 0 ? top + pad : top + (height - iconSize) / 2;
                 InterpolationMode interpolation = g.InterpolationMode;
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.DrawImage(icon, left + key + pad, iconTop, iconSize, iconSize);
                 g.InterpolationMode = interpolation;
 
                 float textLeft = left + key + pad + iconSize + gap;
-                float textTop = top + (height - lineHeight * 3) / 2;
+                float textTop = top + (height - lineHeight * lines) / 2;
                 g.DrawString(process.DisplayName, BoldFont, primary, textLeft, textTop);
                 if (about.Length > 0)
                     g.DrawString(about, Font, secondary, textLeft + nameSize.Width - aboutSize.Width, textTop);
                 g.DrawString(value, BoldFont, primary, textLeft, textTop + lineHeight);
                 g.DrawString(when, Font, secondary, textLeft + valueSize.Width - 4 * s, textTop + lineHeight);
                 g.DrawString(detail, Font, secondary, textLeft, textTop + lineHeight * 2);
+                using (var right = new StringFormat { Alignment = StringAlignment.Far })
+                {
+                    for (int i = 0; i < parts.Count; i++)
+                    {
+                        float y = textTop + lineHeight * (4 + i);
+                        g.DrawString(parts[i].Key, Font, secondary, textLeft, y);
+                        g.DrawString(parts[i].Value, Font, primary, new RectangleF(textLeft, y, textWidth, lineHeight), right);
+                    }
+                }
             }
         }
 
@@ -1108,7 +1170,9 @@ namespace ProcessStreamgraph
             mouseInside = true;
             mouse = e.Location;
             UpdateHover();
-            // The system band has a tooltip but is no process to select or act on.
+            // The system band is no process to select or act on; the memory one opens its breakdown.
+            if (hoverProcess != null && IsSystemLayer(hoverProcess) && metric == Metric.Memory && e.Button == MouseButtons.Left)
+                SystemMemoryClicked?.Invoke();
             if (hoverProcess == null || IsSystemLayer(hoverProcess)) return;
             if (e.Button == MouseButtons.Left) ProcessClicked?.Invoke(hoverProcess);
             else ProcessMenuRequested?.Invoke(hoverProcess, PointToScreen(e.Location));

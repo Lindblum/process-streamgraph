@@ -461,6 +461,7 @@ namespace ProcessStreamgraph
                 packet.Number = packets.Count + 1;
                 Relate(packet);
                 packets.Add(packet);
+                ActivityLog.Current?.SeePacket(packet);
                 if (Shows(packet)) rows.Add(packet);
                 packetBytes += packet.Data.Length;
                 if (packets.Count >= MaxPackets || packetBytes >= MaxBytes) break;

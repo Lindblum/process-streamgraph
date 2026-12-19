@@ -31,6 +31,8 @@ namespace ProcessStreamgraph
         public string PdoName = "";         // the kernel's device object, such as \Device\00000042
         public string Drives = "";          // drive letters of a disk, volume or USB storage device, such as "E:"
         public string Resolution = "";      // a monitor's display mode, or a display adapter's monitors' modes
+        public string Model = "";           // the product, when its vendor and product IDs are known ones
+        public string BluetoothAddress = "";// its own, or that of the Bluetooth link it is on, such as 75:01:E1:A8:94:F6
         public DateTime? DriverDate;
         public string[] HardwareIds = Array.Empty<string>();
         public TreeNode Node;
@@ -119,6 +121,7 @@ namespace ProcessStreamgraph
             {
                 SetupDiDestroyDeviceInfoList(set);
             }
+            DeviceModels.Add(result);
             try { AddDriveLetters(result); }
             catch (Exception) { }   // the drive letters are a convenience; the list stands without them
             // Per-monitor DPI awareness for the lookup, so that Windows gives real sizes and scales

@@ -33,8 +33,12 @@ namespace ProcessStreamgraph
         private NumericUpDown refreshSeconds;
         private Button safetySources, fileInUse;
         private FileInUseForm fileInUseForm;
+        private SystemMemoryForm systemMemoryForm;
+        private readonly ActivityLog activityLog = new ActivityLog();
+        private LoggingForm loggingForm;
+        private Button logging;
         // Lengths of the time axis, in seconds, that the time span slider steps through.
-        internal static readonly int[] TimeSpans = { 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, ProcessMonitor.HistorySeconds };
+        internal static readonly int[] TimeSpans = TimeSpanChoices.All;
         private Control timeBar;
         private TrackBar timeSpan;
         private const int MinGraphHeight = 200;     // an open graph's least automatic height, in 96-DPI units
@@ -117,6 +121,7 @@ namespace ProcessStreamgraph
                     Margin = new Padding(0, i == 0 ? 0 : 1, 0, 0)
                 };
                 graph.ProcessClicked += SelectInTree;
+                graph.SystemMemoryClicked += ShowSystemMemory;
                 graph.ProcessMenuRequested += (process, location) => processMenu.Show(process, location, tree.CellsOf(process), -1);
                 graph.ElevationRequested += RestartElevated;
                 graph.CollapsedChanged += LayoutGraphs;
@@ -301,10 +306,46 @@ namespace ProcessStreamgraph
             NativeMethods.SetDarkTitleBar(Handle, streamGraphs[0].Theme.IsDark);
             base.OnLoad(e);
 
+            // Earlier runs' System & shared memory, for the chart, read in the background: the disk may be slow.
+            DateTime since = DateTime.Now.AddDays(-3);
+            System.Threading.Tasks.Task.Run(() => activityLog.LoadSystemTrend(since)).ContinueWith(t =>
+            {
+                if (t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && t.Result.Count > 0 && !IsDisposed)
+                    BeginInvoke((Action)(() =>
+                    {
+                        monitor.SystemBreakdown.AddHistory(t.Result);
+                        systemMemoryForm?.RefreshData();
+                    }));
+            });
+
+            // Earlier runs' snapshots from the last few minutes, for the graphs, ahead of this run's first sample.
+            // They must go in before it, so the window waits for them, but not long: the disk may be busy.
+            DateTime recent = DateTime.Now.AddSeconds(-(ProcessMonitor.HistorySeconds + 5));
+            var history = System.Threading.Tasks.Task.Run(() => activityLog.LoadHistory(recent));
+            if (history.Wait(3000) && history.Status == System.Threading.Tasks.TaskStatus.RanToCompletion)
+                monitor.AddHistory(history.Result);
+
+            // Older snapshots, back two days, for the longer time spans: read in the background, since there
+            // may be a lot of them, and put in front of the history when done.
+            DateTime until = monitor.TiersStart, back = DateTime.Now.AddDays(-2);
+            System.Threading.Tasks.Task.Run(() => monitor.BuildTiers(activityLog.ReadHistory(back, until), until)).ContinueWith(t =>
+            {
+                if (t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && !IsDisposed)
+                    BeginInvoke((Action)(() =>
+                    {
+                        monitor.PrependHistory(t.Result);
+                        foreach (StreamGraphControl graph in streamGraphs) graph.Rebuild();
+                        HistoryLoaded?.Invoke();
+                    }));
+            });
+
             TakeSample();
             timer.Start();
             animation.Start();
         }
+
+        /// <summary>Raised when earlier runs' logs have been put into the long history, for views drawing from it.</summary>
+        internal event Action HistoryLoaded;
 
         /// <summary>The bar above the graphs with the slider that sets how much history they show.</summary>
         private Control BuildTimeBar()
@@ -372,8 +413,7 @@ namespace ProcessStreamgraph
             return bar;
         }
 
-        internal static string SpanText(int seconds) =>
-            seconds < 60 ? seconds + " s" : seconds % 60 == 0 ? seconds / 60 + " min" : (seconds / 60.0).ToString("0.#") + " min";
+        internal static string SpanText(int seconds) => TimeSpanChoices.Text(seconds);
 
         private Control BuildToolbar()
         {
@@ -443,6 +483,18 @@ namespace ProcessStreamgraph
             };
             fileInUse.Click += (s, e) => ShowFileInUse();
             bar.Controls.Add(fileInUse);
+
+            logging = new Button
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Anchor = AnchorStyles.Left,
+                Padding = new Padding(6, 0, 6, 0),
+                Margin = new Padding(6, 0, 3, 0)
+            };
+            logging.Click += (s, e) => ShowLogging();
+            ShowLoggingState();
+            bar.Controls.Add(logging);
             dropdowns = new[] { layerSort, systemBand, themes };
             return bar;
         }
@@ -464,7 +516,7 @@ namespace ProcessStreamgraph
             }
             refreshSeconds.BackColor = theme.IsDark ? theme.InactiveSelection : theme.Window;
             refreshSeconds.ForeColor = theme.WindowText;
-            foreach (Button button in new[] { safetySources, fileInUse })
+            foreach (Button button in new[] { safetySources, fileInUse, logging })
             {
                 button.FlatStyle = theme.IsDark ? FlatStyle.Flat : FlatStyle.Standard;
                 button.BackColor = theme.IsDark ? theme.InactiveSelection : SystemColors.Control;
@@ -491,6 +543,9 @@ namespace ProcessStreamgraph
         private void TakeSample()
         {
             monitor.Sample();
+            activityLog.Sample(monitor);
+            systemMemoryForm?.RefreshData();
+            loggingForm?.RefreshData();
             // While minimized nothing is drawn: the history keeps filling, and the tree keeps track of
             // which processes exist, but the graphs wait to be rebuilt until the window is back.
             if (WindowState == FormWindowState.Minimized)
@@ -504,7 +559,7 @@ namespace ProcessStreamgraph
             WorkingFolders.Update(monitor);
             RendererPages.Update(monitor);
             SyncTree();
-            foreach (StreamGraphControl graph in streamGraphs) graph.Rebuild();
+            foreach (StreamGraphControl graph in streamGraphs) graph.SampleTaken();
         }
 
         protected override void OnResize(EventArgs e)
@@ -760,6 +815,44 @@ namespace ProcessStreamgraph
             fileInUseForm.Show(this);
         }
 
+        /// <summary>Opens the breakdown of System &amp; shared memory, or brings it forward if it is already open.</summary>
+        private void ShowSystemMemory()
+        {
+            if (systemMemoryForm != null)
+            {
+                systemMemoryForm.Activate();
+                return;
+            }
+            systemMemoryForm = new SystemMemoryForm(monitor, theme, DeviceDpi, tree.Font);
+            systemMemoryForm.FormClosed += (s, e) =>
+            {
+                systemMemoryForm.Dispose();
+                systemMemoryForm = null;
+            };
+            systemMemoryForm.Show(this);
+        }
+
+        /// <summary>Opens the logging options, or brings them forward if they are already open.</summary>
+        private void ShowLogging()
+        {
+            if (loggingForm != null)
+            {
+                loggingForm.Activate();
+                return;
+            }
+            loggingForm = new LoggingForm(activityLog, monitor, theme, DeviceDpi, tree.Font);
+            loggingForm.FormClosed += (s, e) =>
+            {
+                loggingForm.Dispose();
+                loggingForm = null;
+                ShowLoggingState();
+            };
+            loggingForm.Show(this);
+        }
+
+        /// <summary>The header button says whether logs are being written.</summary>
+        private void ShowLoggingState() => logging.Text = activityLog.Settings.Enabled ? "Logging: On\u2026" : "Logging\u2026";
+
         private void SetSelected(ProcInfo process)
         {
             foreach (StreamGraphControl graph in streamGraphs) graph.Selected = process;
@@ -798,6 +891,7 @@ namespace ProcessStreamgraph
                 safety.Dispose();
                 timer.Dispose();
                 animation.Dispose();
+                activityLog.Dispose();
                 monitor.Dispose();
                 icons.Dispose();
             }

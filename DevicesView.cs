@@ -9,7 +9,7 @@ namespace ProcessStreamgraph
 {
     internal enum DeviceColumn
     {
-        Name, Type, Status, Drive, Resolution, Connected, Disconnected, Installed, Manufacturer, DriverVersion, DriverProvider, DriverDate,
+        Name, Type, Status, Model, BluetoothAddress, Drive, Resolution, Connected, Disconnected, Installed, Manufacturer, DriverVersion, DriverProvider, DriverDate,
         Service, Location, Enumerator, BiosName, PdoName, HardwareId, InstanceId
     }
 
@@ -28,6 +28,8 @@ namespace ProcessStreamgraph
             new ColumnSpec("Device", 340),
             new ColumnSpec("Type", 150),
             new ColumnSpec("Status", 150),
+            new ColumnSpec("Model", 230),
+            new ColumnSpec("Bluetooth Address", 140),
             new ColumnSpec("Drive", 70),
             new ColumnSpec("Resolution", 190),
             new ColumnSpec("Connected", 130) { Text = false, DescendingFirst = true },
@@ -71,6 +73,8 @@ namespace ProcessStreamgraph
                 case DeviceColumn.Service: return d.Service;
                 case DeviceColumn.Location: return d.Location;
                 case DeviceColumn.Enumerator: return d.Enumerator;
+                case DeviceColumn.Model: return d.Model;
+                case DeviceColumn.BluetoothAddress: return d.BluetoothAddress;
                 case DeviceColumn.Drive: return d.Drives;
                 case DeviceColumn.Resolution: return d.Resolution;
                 case DeviceColumn.BiosName: return d.BiosName;
@@ -108,6 +112,19 @@ namespace ProcessStreamgraph
                     return "When Windows last found the device: when it was plugged in or turned on, or when the computer started.";
                 case DeviceColumn.Disconnected:
                     return "When the device was last unplugged, turned off or removed.";
+                case DeviceColumn.Model:
+                {
+                    var ids = DeviceModels.UsbIdsOf(d);
+                    string reported = ids.HasValue ? $"Vendor ID {ids.Value.Vendor:X4}, product ID {ids.Value.Product:X4}." : null;
+                    if (d.Model.Length > 0)
+                        return "Named from the vendor and product IDs the device reports" + (reported != null ? ": " + reported : ", which its Bluetooth services report.") +
+                               " The full model number and serial on its label aren't sent to the computer.";
+                    return reported != null ? reported + " Not a product the program knows by name." : null;
+                }
+                case DeviceColumn.BluetoothAddress:
+                    return d.BluetoothAddress.Length > 0
+                        ? "The Bluetooth address: the one identifier unique to this device that it reports. Devices under a Bluetooth link show the link's."
+                        : null;
                 case DeviceColumn.Drive:
                     return d.Drives.Length > 0 ? "The drive letters of the disk, volume or USB storage device." : null;
                 case DeviceColumn.Resolution:
@@ -345,6 +362,8 @@ namespace ProcessStreamgraph
             d.Manufacturer.IndexOf(text, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
             d.InstanceId.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0 ||
             d.Drives.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0 ||
+            d.Model.IndexOf(text, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+            d.BluetoothAddress.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0 ||
             d.Resolution.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0 ||
             d.BiosName.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0 ||
             d.PdoName.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0 ||

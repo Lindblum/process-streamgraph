@@ -245,6 +245,17 @@ namespace ProcessStreamgraph
             }
         }
 
+        /// <summary>
+        /// A name an earlier run saw looked up for an address, from its logs; one looked up during this run
+        /// takes precedence.
+        /// </summary>
+        public void RememberName(IpAddr address, string name)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            lock (namesGate)
+                if (names.Count < MaxNames && !names.ContainsKey(address)) names[address] = name;
+        }
+
         /// <summary>The domain a process (or failing that, any process) last looked up and got this address for.</summary>
         public string NameFor(int pid, IpAddr address)
         {

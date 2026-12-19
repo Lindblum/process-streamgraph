@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -24,6 +25,7 @@ namespace ProcessStreamgraph
         public long CreateTime;          // FILETIME (UTC); 0 when unknown
         public Color Color;
         public bool Alive = true;
+        public bool Logged;              // read back from an earlier run's logs, not seen running in this one
         public long FirstSample;
         public long LastSample;
         public double Cpu;               // latest sample, percent of all processors
@@ -44,11 +46,25 @@ namespace ProcessStreamgraph
         public TreeNode Node;
 
         internal long LastCpuTime;
-        internal readonly float[] CpuHistory = new float[ProcessMonitor.HistoryLength];
-        internal readonly float[] MemHistory = new float[ProcessMonitor.HistoryLength];   // MB
-        internal readonly float[] NetHistory = new float[ProcessMonitor.HistoryLength];   // KB/s
-        internal readonly float[] GpuHistory = new float[ProcessMonitor.HistoryLength];   // percent
-        internal readonly float[] GpuMemHistory = new float[ProcessMonitor.HistoryLength];   // MB
+        // Each sample of the last few minutes, by slot; null before the process has any, and once it is
+        // out of them, while the coarse tiers may still hold it.
+        internal float[] CpuHistory;
+        internal float[] MemHistory;      // MB
+        internal float[] NetHistory;      // KB/s
+        internal float[] GpuHistory;      // percent
+        internal float[] GpuMemHistory;   // MB
+
+        internal void EnsureHistory()
+        {
+            if (CpuHistory != null) return;
+            CpuHistory = new float[ProcessMonitor.HistoryLength];
+            MemHistory = new float[ProcessMonitor.HistoryLength];
+            NetHistory = new float[ProcessMonitor.HistoryLength];
+            GpuHistory = new float[ProcessMonitor.HistoryLength];
+            GpuMemHistory = new float[ProcessMonitor.HistoryLength];
+        }
+
+        internal void ReleaseHistory() => CpuHistory = MemHistory = NetHistory = GpuHistory = GpuMemHistory = null;
 
         public Safety Safety => Report?.Overall ?? Safety.Unrated;
 
@@ -77,6 +93,18 @@ namespace ProcessStreamgraph
             connection.Received += received;
             connection.LastActive = now;
             connection.Record(sample, sent, received, sample - ProcessMonitor.HistoryLength + 1);
+        }
+
+        /// <summary>Adds traffic an earlier run logged, to the totals only: its samples are in the coarse tiers.</summary>
+        internal void AddLoggedTraffic(Endpoint remote, long sent, long received, DateTime time, string state)
+        {
+            if (Connections == null) Connections = new Dictionary<Endpoint, Connection>();
+            if (!Connections.TryGetValue(remote, out Connection connection))
+                Connections[remote] = connection = new Connection { Endpoint = remote };
+            connection.Sent += sent;
+            connection.Received += received;
+            if (time > connection.LastActive) connection.LastActive = time;
+            if (!string.IsNullOrEmpty(state)) connection.State = state;
         }
 
         /// <summary>Rebuilds Details, and a service host's display name, after what they are made from changes.</summary>
@@ -117,7 +145,7 @@ namespace ProcessStreamgraph
         /// </summary>
         public float Value(Metric metric, long sample)
         {
-            if (sample < FirstSample || sample > LastSample) return 0f;
+            if (sample < FirstSample || sample > LastSample || CpuHistory == null) return 0f;
             int slot = (int)(sample % ProcessMonitor.HistoryLength);
             switch (metric)
             {
@@ -128,6 +156,31 @@ namespace ProcessStreamgraph
                 default: return NetHistory[slot];
             }
         }
+    }
+
+    /// <summary>One moment from an earlier run's logs: every process, the System &amp; shared total, and the traffic since the one before.</summary>
+    internal sealed class LoggedSample
+    {
+        public DateTime Time;
+        public bool StartsRun;                  // the first of a run, after a gap when the program wasn't running
+        public readonly List<LoggedProcess> Processes = new List<LoggedProcess>();
+        public readonly List<LoggedTraffic> Traffic = new List<LoggedTraffic>();
+        public float SystemMegabytes = float.NaN;
+    }
+
+    internal struct LoggedProcess
+    {
+        public int Pid, ParentPid;
+        public string Name;
+        public float Cpu, MemoryMB, NetworkKBs, Gpu, GpuMemoryMB;
+    }
+
+    internal struct LoggedTraffic
+    {
+        public int Pid;
+        public string Name, Host, State;
+        public Endpoint Remote;
+        public long Sent, Received;
     }
 
     /// <summary>
@@ -197,6 +250,9 @@ namespace ProcessStreamgraph
             Details = "Kernel, shared libraries and files, page tables, drivers"
         };
 
+        /// <summary>System &amp; shared split into its parts, and the kernel's pool use by tag.</summary>
+        public SystemMemoryMonitor SystemBreakdown { get; } = new SystemMemoryMonitor();
+
         /// <summary>
         /// Processor time spent on hardware interrupts and deferred procedure calls, which no process is
         /// charged for. Not one of <see cref="Processes"/>; only CPU is set.
@@ -214,6 +270,45 @@ namespace ProcessStreamgraph
         public ProcessMonitor()
         {
             buffer = Marshal.AllocHGlobal(bufferSize);
+            SystemMemory.EnsureHistory();
+            Interrupts.EnsureHistory();
+            Fine = new FineHistory(this);
+        }
+
+        /// <summary>Every sample of the last five minutes.</summary>
+        public FineHistory Fine { get; }
+
+        /// <summary>
+        /// Averages of the samples over 5 seconds for the last hour or so, and over a minute for the last two
+        /// days, for longer time spans.
+        /// </summary>
+        public HistoryTier[] Tiers { get; } = { new HistoryTier(5, 760), new HistoryTier(60, 2 * 1440 + 30) };
+
+        public const int TierSpanSeconds0 = 3600;   // the longest time span the 5-second tier serves
+
+        /// <summary>The samples to draw a time span from (0 for everything): the finest that reaches back far enough.</summary>
+        public ISampleSource SourceFor(int spanSeconds) =>
+            spanSeconds > 0 && spanSeconds <= HistorySeconds ? Fine
+            : spanSeconds > 0 && spanSeconds <= TierSpanSeconds0 ? (ISampleSource)Tiers[0]
+            : Tiers[1];
+
+        private bool liveStartsRun;     // the next sample follows history from the logs, after a gap
+
+        // Adds the sample in the given slot to the coarse tiers: every process present in it, the two
+        // system bands, and the traffic by endpoint.
+        private void Fold(int slot, IEnumerable<ProcInfo> present, bool startsRun,
+                          IEnumerable<KeyValuePair<ProcInfo, KeyValuePair<Endpoint, (long Sent, long Received)>>> moved)
+        {
+            foreach (HistoryTier tier in Tiers)
+            {
+                tier.BeginSample(sampleTimes[slot], sampleSeconds[slot], startsRun);
+                foreach (ProcInfo p in present)
+                    tier.AddValues(p, p.CpuHistory[slot], p.MemHistory[slot], p.NetHistory[slot], p.GpuHistory[slot], p.GpuMemHistory[slot]);
+                tier.AddValues(SystemMemory, 0, SystemMemory.MemHistory[slot], 0, 0, 0);
+                tier.AddValues(Interrupts, Interrupts.CpuHistory[slot], 0, 0, 0, 0);
+                if (moved != null)
+                    foreach (var entry in moved) tier.AddTraffic(entry.Key, entry.Value.Key, entry.Value.Value.Sent, entry.Value.Value.Received);
+            }
         }
 
         public DateTime SampleTime(long sample) => sampleTimes[(int)(sample % HistoryLength)];
@@ -303,6 +398,7 @@ namespace ProcessStreamgraph
             SystemMemory.Memory = Math.Max(0, NativeMethods.GetMemoryInUse() - privateTotal);
             SystemMemory.MemHistory[slot] = SystemMemory.Memory / 1048576f;
             SystemMemory.LastSample = SampleIndex;
+            SystemBreakdown.Sample(SampleIndex, SystemMemory.Memory);
 
             long interruptTime = NativeMethods.GetInterruptAndDpcTime(processorCount);
             double interrupts = cpuCapacity > 0 && lastInterruptTime > 0 ? (interruptTime - lastInterruptTime) * 100.0 / cpuCapacity : 0;
@@ -312,13 +408,20 @@ namespace ProcessStreamgraph
             Interrupts.LastSample = SampleIndex;
 
             // Traffic by endpoint goes to the processes as they now stand, new ones included.
+            var moved = new List<KeyValuePair<ProcInfo, KeyValuePair<Endpoint, (long, long)>>>();
             if (flows.Count > 0)
             {
                 DateTime now = DateTime.Now;
                 foreach (KeyValuePair<NetworkMonitor.Flow, NetworkMonitor.FlowBytes> flow in flows)
                     if (live.TryGetValue(flow.Key.Pid, out ProcInfo owner))
+                    {
                         owner.AddTraffic(flow.Key.Remote, flow.Value.Sent, flow.Value.Received, now, SampleIndex);
+                        moved.Add(new KeyValuePair<ProcInfo, KeyValuePair<Endpoint, (long, long)>>(owner,
+                            new KeyValuePair<Endpoint, (long, long)>(flow.Key.Remote, (flow.Value.Sent, flow.Value.Received))));
+                    }
             }
+            Fold(slot, live.Values, liveStartsRun, moved);
+            liveStartsRun = false;
 
             foreach (ProcInfo p in all)
             {
@@ -330,8 +433,207 @@ namespace ProcessStreamgraph
                 }
             }
             long oldest = SampleIndex - HistoryLength + 1;
-            all.RemoveAll(p => !p.Alive && p.LastSample < oldest);
+            all.RemoveAll(p =>
+            {
+                if (p.Alive || p.LastSample >= oldest) return false;
+                p.ReleaseHistory();     // the coarse tiers keep what they need of it
+                return true;
+            });
             lastSampleFileTime = DateTime.UtcNow.ToFileTimeUtc();
+            if (namelessLogged) LendPaths();
+        }
+
+        /// <summary>
+        /// Puts snapshots logged by earlier runs into the history ahead of this run's samples, so the graphs
+        /// show them. Only before the first sample, and only what falls within the history's length. Each run
+        /// is closed off with an empty sample on either side, so the time the program wasn't running stays a
+        /// gap instead of being bridged.
+        /// </summary>
+        public void AddHistory(List<LoggedSample> samples)
+        {
+            if (SampleIndex >= 0 || samples == null || samples.Count == 0) return;
+            DateTime now = DateTime.Now;
+            double nowSeconds = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
+            List<LoggedSample> recent = samples.FindAll(s => s.Time < now && (now - s.Time).TotalSeconds <= HistorySeconds + 5);
+            if (recent.Count == 0) return;
+            // Room for the empty samples around each run and for this run's samples, which push the oldest out anyway.
+            int room = HistoryLength / 2;
+            if (recent.Count > room) recent.RemoveRange(0, recent.Count - room);
+            recent[0].StartsRun = true;
+
+            int Push(DateTime time)
+            {
+                SampleIndex++;
+                int slot = (int)(SampleIndex % HistoryLength);
+                sampleTimes[slot] = time;
+                sampleSeconds[slot] = nowSeconds - (now - time).TotalSeconds;
+                SystemMemory.MemHistory[slot] = 0;
+                Interrupts.CpuHistory[slot] = 0;
+                return slot;
+            }
+
+            var run = new Dictionary<KeyValuePair<int, string>, ProcInfo>();
+            ProcInfo Find(int pid, string name, int parentPid)
+            {
+                var key = new KeyValuePair<int, string>(pid, name ?? "");
+                if (!run.TryGetValue(key, out ProcInfo p))
+                {
+                    p = new ProcInfo
+                    {
+                        Pid = pid, ParentPid = parentPid, Name = name ?? "<unknown>", Alive = false, Logged = true,
+                        Color = ColorFor(name ?? "", pid), FirstSample = SampleIndex
+                    };
+                    p.EnsureHistory();
+                    p.RefreshDetails();
+                    run[key] = p;
+                    all.Add(p);
+                }
+                return p;
+            }
+
+            for (int i = 0; i < recent.Count; i++)
+            {
+                LoggedSample sample = recent[i];
+                double spacing = i > 0 && !sample.StartsRun ? (sample.Time - recent[i - 1].Time).TotalSeconds
+                    : i + 1 < recent.Count && !recent[i + 1].StartsRun ? (recent[i + 1].Time - sample.Time).TotalSeconds : 5;
+                if (sample.StartsRun)
+                {
+                    run.Clear();
+                    double gap = i > 0 ? (sample.Time - recent[i - 1].Time).TotalSeconds : double.PositiveInfinity;
+                    Push(sample.Time.AddSeconds(-Math.Min(spacing, gap / 3)));
+                }
+                int slot = Push(sample.Time);
+                var present = new List<ProcInfo>(sample.Processes.Count);
+                var moved = new List<KeyValuePair<ProcInfo, KeyValuePair<Endpoint, (long, long)>>>();
+                foreach (LoggedProcess logged in sample.Processes)
+                {
+                    ProcInfo p = Find(logged.Pid, logged.Name, logged.ParentPid);
+                    present.Add(p);
+                    p.LastSample = SampleIndex;
+                    p.Cpu = logged.Cpu;
+                    p.Memory = (long)(logged.MemoryMB * 1048576.0);
+                    p.Network = logged.NetworkKBs;
+                    p.Gpu = logged.Gpu;
+                    p.GpuMemory = (long)(logged.GpuMemoryMB * 1048576.0);
+                    p.CpuHistory[slot] = p.Pid == 0 ? 0f : logged.Cpu;
+                    p.MemHistory[slot] = logged.MemoryMB;
+                    p.NetHistory[slot] = logged.NetworkKBs;
+                    p.GpuHistory[slot] = logged.Gpu;
+                    p.GpuMemHistory[slot] = logged.GpuMemoryMB;
+                }
+                if (!float.IsNaN(sample.SystemMegabytes)) SystemMemory.MemHistory[slot] = sample.SystemMegabytes;
+                foreach (LoggedTraffic traffic in sample.Traffic)
+                {
+                    ProcInfo p = Find(traffic.Pid, traffic.Name, 0);
+                    if (p.LastSample < p.FirstSample) p.LastSample = SampleIndex;
+                    p.AddTraffic(traffic.Remote, traffic.Sent, traffic.Received, sample.Time, SampleIndex);
+                    if (!string.IsNullOrEmpty(traffic.State)) p.Connections[traffic.Remote].State = traffic.State;
+                    network.RememberName(traffic.Remote.Address, traffic.Host);
+                    moved.Add(new KeyValuePair<ProcInfo, KeyValuePair<Endpoint, (long, long)>>(p,
+                        new KeyValuePair<Endpoint, (long, long)>(traffic.Remote, (traffic.Sent, traffic.Received))));
+                }
+                Fold(slot, present, sample.StartsRun, moved);
+                bool ends = i + 1 == recent.Count || recent[i + 1].StartsRun;
+                if (ends)
+                {
+                    double gap = i + 1 < recent.Count ? (recent[i + 1].Time - sample.Time).TotalSeconds : (now - sample.Time).TotalSeconds;
+                    Push(sample.Time.AddSeconds(Math.Min(spacing, gap / 3)));
+                }
+            }
+            // And one just before this run's first sample, so its processes rise from nothing there.
+            DateTime last = sampleTimes[(int)(SampleIndex % HistoryLength)];
+            Push(now.AddSeconds(-0.5) > last ? now.AddSeconds(-0.5) : last.AddMilliseconds(10));
+            SystemMemory.LastSample = SampleIndex;
+            Interrupts.LastSample = SampleIndex;
+            namelessLogged = true;
+            liveStartsRun = true;
+        }
+
+        /// <summary>When the oldest sample in the coarse tiers was taken, or now when there is none yet.</summary>
+        public DateTime TiersStart => Tiers[1].Start ?? DateTime.Now;
+
+        /// <summary>
+        /// Builds coarse tiers from earlier runs' snapshots, older than any the tiers hold, to be put in front
+        /// of them with <see cref="PrependHistory"/>, from snapshots before <paramref name="until"/>. Runs on any thread: it touches nothing the monitor uses
+        /// but the address names, which are locked. The snapshots are taken one at a time, so that days of them
+        /// need not be held at once.
+        /// </summary>
+        public HistoryTier[] BuildTiers(IEnumerable<LoggedSample> samples, DateTime until)
+        {
+            var built = new HistoryTier[Tiers.Length];
+            for (int t = 0; t < built.Length; t++) built[t] = new HistoryTier(Tiers[t].BucketSeconds, int.MaxValue);
+            DateTime now = DateTime.Now;
+            double nowSeconds = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
+            // The 5-second tier holds about an hour; there is no point filling it with more.
+            DateTime fineFrom = until.AddSeconds(-TierSpanSeconds0 - 600);
+            var run = new Dictionary<KeyValuePair<int, string>, ProcInfo>();
+            ProcInfo Find(int pid, string name, int parentPid)
+            {
+                var key = new KeyValuePair<int, string>(pid, name ?? "");
+                if (!run.TryGetValue(key, out ProcInfo p))
+                {
+                    p = new ProcInfo
+                    {
+                        Pid = pid, ParentPid = parentPid, Name = name ?? "<unknown>", Alive = false, Logged = true,
+                        Color = ColorFor(name ?? "", pid), FirstSample = 0, LastSample = -1
+                    };
+                    p.RefreshDetails();
+                    run[key] = p;
+                }
+                return p;
+            }
+            foreach (LoggedSample sample in samples)
+            {
+                if (sample.StartsRun) run.Clear();
+                double steady = nowSeconds - (now - sample.Time).TotalSeconds;
+                for (int t = 0; t < built.Length; t++)
+                {
+                    if (t == 0 && sample.Time < fineFrom) continue;
+                    HistoryTier tier = built[t];
+                    tier.BeginSample(sample.Time, steady, sample.StartsRun);
+                    foreach (LoggedProcess logged in sample.Processes)
+                        tier.AddValues(Find(logged.Pid, logged.Name, logged.ParentPid), logged.Pid == 0 ? 0 : logged.Cpu,
+                                       logged.MemoryMB, logged.NetworkKBs, logged.Gpu, logged.GpuMemoryMB);
+                    if (!float.IsNaN(sample.SystemMegabytes)) tier.AddValues(SystemMemory, 0, sample.SystemMegabytes, 0, 0, 0);
+                    foreach (LoggedTraffic traffic in sample.Traffic)
+                        tier.AddTraffic(Find(traffic.Pid, traffic.Name, 0), traffic.Remote, traffic.Sent, traffic.Received);
+                }
+                foreach (LoggedTraffic traffic in sample.Traffic)
+                {
+                    Find(traffic.Pid, traffic.Name, 0).AddLoggedTraffic(traffic.Remote, traffic.Sent, traffic.Received, sample.Time, traffic.State);
+                    network.RememberName(traffic.Remote.Address, traffic.Host);
+                }
+            }
+            foreach (HistoryTier tier in built) tier.Close();
+            return built;
+        }
+
+        /// <summary>Puts tiers from <see cref="BuildTiers"/> in front of the monitor's own.</summary>
+        public void PrependHistory(HistoryTier[] older)
+        {
+            for (int t = 0; t < Tiers.Length && t < older.Length; t++) Tiers[t].Prepend(older[t]);
+            LendPaths();
+        }
+
+        // Set while processes from the logs still lack the file path a running process of the same name can lend them.
+        private bool namelessLogged;
+
+        /// <summary>
+        /// Gives processes read from the logs, which name only the file, the path of a running process of the
+        /// same name, for their icon and display name.
+        /// </summary>
+        private void LendPaths()
+        {
+            namelessLogged = false;
+            var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ProcInfo p in live.Values)
+                if (p.Path != null && !paths.ContainsKey(p.Name)) paths[p.Name] = p.Path;
+            foreach (ProcInfo p in all.Concat(Tiers[1].Processes))
+            {
+                if (!p.Logged || p.Path != null || !paths.TryGetValue(p.Name, out string path)) continue;
+                p.Path = path;
+                p.RefreshDetails();
+            }
         }
 
         private ProcInfo CreateProcess(int pid, ref NativeMethods.SYSTEM_PROCESS_INFORMATION spi)
@@ -366,6 +668,7 @@ namespace ProcessStreamgraph
                 FirstSample = SampleIndex,
                 Role = role
             };
+            process.EnsureHistory();
             process.RefreshDetails();
             return process;
         }
@@ -427,6 +730,7 @@ namespace ProcessStreamgraph
         public void Dispose()
         {
             network.Dispose();
+            SystemBreakdown.Dispose();
             if (buffer != IntPtr.Zero)
             {
                 Marshal.FreeHGlobal(buffer);

@@ -461,7 +461,11 @@ namespace ProcessStreamgraph
             trackBar.ValueChanged += (s, e) =>
             {
                 shown.Text = MainForm.SpanText(spans[trackBar.Value]);
+                bool wasLong = monitor.SourceFor(graph.VisibleSeconds) is HistoryTier;
                 graph.VisibleSeconds = spans[trackBar.Value];
+                // A long span draws from a coarse tier, and may take in processes the short ones don't.
+                if (wasLong != monitor.SourceFor(graph.VisibleSeconds) is HistoryTier) Refill();
+                UpdateGraph();
             };
             bar.Controls.Add(new Label { Text = "Time span:", AutoSize = true, Anchor = AnchorStyles.Left });
             bar.Controls.Add(trackBar);
@@ -502,19 +506,30 @@ namespace ProcessStreamgraph
         {
             graphSample = monitor.SampleIndex;
             TrafficDirection direction = graph.Direction;
-            int count = monitor.SampleCount;
-            if (count < 2) return;
-            long first = graphSample - count + 1;
-            graph.RefreshSeconds = Math.Max(0.1, monitor.SampleSeconds(graphSample) - monitor.SampleSeconds(graphSample - 1));
+            // Long time spans draw from a coarse tier, whose samples each hold several seconds' traffic.
+            ISampleSource source = monitor.SourceFor(graph.VisibleSeconds);
+            HistoryTier tier = source as HistoryTier;
+            long latest = source.Latest;
+            int count = (int)Math.Max(0, latest - source.First + 1);
+            if (count < 2)
+            {
+                graph.SetData(source, source.First, new List<GraphSeries>());
+                return;
+            }
+            long first = source.First;
+            if (monitor.SampleCount >= 2)
+                graph.RefreshSeconds = Math.Max(0.1, monitor.SampleSeconds(graphSample) - monitor.SampleSeconds(graphSample - 1));
             var byKey = new Dictionary<string, GraphSeries>();
             var addresses = new Dictionary<string, HashSet<string>>();
             var uses = new Dictionary<string, string>();
             foreach (ProcInfo p in Members(out _))
             {
                 if (p.Connections == null) continue;
+                Dictionary<Endpoint, List<Moved>> tiered = tier?.TrafficOf(p);
                 foreach (Connection c in p.Connections.Values)
                 {
-                    if (c.History.Count == 0 || c.History[c.History.Count - 1].Sample < first || !rows.TryGetValue(c.Endpoint, out Row row)) continue;
+                    List<Moved> history = tier == null ? c.History : tiered != null && tiered.TryGetValue(c.Endpoint, out List<Moved> h) ? h : null;
+                    if (history == null || history.Count == 0 || history[history.Count - 1].Sample < first || !rows.TryGetValue(c.Endpoint, out Row row)) continue;
                     string key = GraphKey(row);
                     if (!byKey.TryGetValue(key, out GraphSeries series))
                     {
@@ -533,13 +548,12 @@ namespace ProcessStreamgraph
                     if (row.Use != "" && !uses.ContainsKey(key)) uses[key] = row.Use;
                     series.Total += direction == TrafficDirection.Sent ? c.Sent : direction == TrafficDirection.Received ? c.Received : c.Sent + c.Received;
                     if (series.Detail == null && row.Location != "" && row.Location != "…") series.Detail = row.Location;
-                    foreach (Moved moved in c.History)
+                    foreach (Moved moved in history)
                     {
-                        if (moved.Sample < first || moved.Sample > graphSample) continue;
+                        if (moved.Sample < first || moved.Sample > latest) continue;
                         long bytes = direction == TrafficDirection.Sent ? moved.Sent : direction == TrafficDirection.Received ? moved.Received : moved.Sent + moved.Received;
                         if (bytes == 0) continue;
-                        double seconds = moved.Sample > 0 ? monitor.SampleSeconds(moved.Sample) - monitor.SampleSeconds(moved.Sample - 1) : 1;
-                        series.Values[moved.Sample - first] += (float)(bytes / 1024.0 / Math.Max(seconds, 0.05));
+                        series.Values[moved.Sample - first] += (float)(bytes / 1024.0 / source.Duration(moved.Sample));
                     }
                 }
             }
@@ -551,7 +565,7 @@ namespace ProcessStreamgraph
                 uses.TryGetValue(series.Key, out string use);
                 series.Detail = string.Join("  ·  ", new[] { use, where, series.Detail }.Where(part => !string.IsNullOrEmpty(part)));
             }
-            graph.SetData(first, byKey.Values.ToList());
+            graph.SetData(source, first, byKey.Values.ToList());
         }
 
         /// <summary>
@@ -786,7 +800,10 @@ namespace ProcessStreamgraph
         {
             helpers = 0;
             target = null;
-            if (pidFilter == null) return new List<ProcInfo>(monitor.Processes);
+            // A time span longer than the monitor's own history reaches the processes only the coarse tiers still hold.
+            bool longSpan = monitor.SourceFor(graph.VisibleSeconds) is HistoryTier;
+            IEnumerable<ProcInfo> known = longSpan ? monitor.Processes.Union(monitor.Tiers[1].Processes) : monitor.Processes;
+            if (pidFilter == null) return new List<ProcInfo>(known);
             // A PID can belong to an exited process and a newer one; the running one comes first.
             foreach (ProcInfo p in monitor.Processes)
                 if (p.Pid == pidFilter && (target == null || (p.Alive && !target.Alive) || (p.Alive == target.Alive && p.CreateTime > target.CreateTime)))
@@ -818,6 +835,11 @@ namespace ProcessStreamgraph
             }
             helpers = found.Count;
             if (includeHelpers.Checked) members.AddRange(found);
+            // The same processes as an earlier run logged them, if they were already running then.
+            var running = new HashSet<KeyValuePair<int, string>>(members.Where(m => !m.Logged).Select(m => new KeyValuePair<int, string>(m.Pid, m.Name.ToLowerInvariant())));
+            foreach (ProcInfo p in known)
+                if (p.Logged && !members.Contains(p) && running.Contains(new KeyValuePair<int, string>(p.Pid, p.Name.ToLowerInvariant())))
+                    members.Add(p);
             return members;
         }
 

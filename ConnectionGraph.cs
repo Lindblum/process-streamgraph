@@ -51,6 +51,8 @@ namespace ProcessStreamgraph
         // The data as last handed over: values for count samples from dataFirst.
         private List<GraphSeries> series = new List<GraphSeries>();
         private long dataFirst;
+        private ISampleSource source;           // whose samples the data is numbered by
+        private double span = 30;               // seconds across the plot: the time span, or for All the data's
 
         // Model built by Rebuild(); cum holds (layers + 1) rows of n boundary values each.
         private GraphSeries[] layers = new GraphSeries[0];
@@ -155,17 +157,18 @@ namespace ProcessStreamgraph
             }
         }
 
-        /// <summary>Hands over new data and redraws.</summary>
-        public void SetData(long first, List<GraphSeries> data)
+        /// <summary>Hands over new data, numbered by the given source's samples from first, and redraws.</summary>
+        public void SetData(ISampleSource from, long first, List<GraphSeries> data)
         {
+            source = from;
             dataFirst = first;
             series = data;
             Rebuild();
         }
 
         private double Lag => Math.Min(refreshSeconds + 0.15, MaxLag);
-        private double MaxLag => Math.Min(Math.Max(3, 3 * refreshSeconds), visibleSeconds);
-        private float PixelsPerSecond => plot.Width / visibleSeconds;
+        private double MaxLag => Math.Min(Math.Max(3, 3 * refreshSeconds), span);
+        private float PixelsPerSecond => (float)(plot.Width / span);
         private float DpiScale => DeviceDpi / 96f;
         private bool Unavailable => !monitor.NetworkAvailable;
         private bool CanElevate => Unavailable && monitor.NetworkAccessDenied;
@@ -229,11 +232,14 @@ namespace ProcessStreamgraph
 
         private void BuildModel()
         {
-            long latest = monitor.SampleIndex;
-            int available = monitor.SampleCount;
-            double now = available > 0 ? monitor.SampleSeconds(latest) : 0;
+            ISampleSource from = source ?? monitor.Fine;
+            long latest = from.Latest;
+            int available = (int)Math.Max(0, latest - from.First + 1);
+            // The right edge is the newest sample of all, even when a coarse tier's own is older.
+            double now = Math.Max(available > 0 ? from.Seconds(latest) : 0, monitor.SampleIndex >= 0 ? monitor.SampleSeconds(monitor.SampleIndex) : 0);
+            span = visibleSeconds > 0 ? visibleSeconds : available > 1 ? Math.Max(10, now - from.Seconds(from.First)) : 30;
             n = 0;
-            while (n < available && now - monitor.SampleSeconds(latest - n) <= visibleSeconds + MaxLag) n++;
+            while (n < available && now - from.Seconds(latest - n) <= span + MaxLag) n++;
             if (n < available) n++;
             firstSample = latest - n + 1;
             anchorTime = now;
@@ -244,7 +250,7 @@ namespace ProcessStreamgraph
             if (xs.Length < n) xs = new float[n];
             float pixelsPerSecond = PixelsPerSecond;
             for (int i = 0; i < n; i++)
-                xs[i] = plot.Right - (float)(now - monitor.SampleSeconds(firstSample + i)) * pixelsPerSecond;
+                xs[i] = plot.Right - (float)(now - from.Seconds(firstSample + i)) * pixelsPerSecond;
             smooth = n < 2 || (xs[n - 1] - xs[0]) / (n - 1) >= 1.5f;
 
             var list = new List<GraphSeries>();
@@ -575,25 +581,16 @@ namespace ProcessStreamgraph
             using (var farMiddle = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
             {
                 g.SmoothingMode = SmoothingMode.None;
-                bool inSeconds = visibleSeconds < 180;
-                int step = 60;
-                if (inSeconds)
-                {
-                    foreach (int candidate in new[] { 1, 2, 5, 10, 15, 20, 30, 60 })
-                    {
-                        step = candidate;
-                        if (visibleSeconds / candidate <= 8) break;
-                    }
-                }
-                float pixelsPerSecond = plot.Width / visibleSeconds;
-                for (int t = 0; t <= visibleSeconds; t += step)
+                int step = TimeSpanChoices.Step(span);
+                float pixelsPerSecond = PixelsPerSecond;
+                for (int t = 0; t <= span; t += step)
                 {
                     float x = (float)Math.Round(plot.Right - t * pixelsPerSecond);
                     g.DrawLine(grid, x, plot.Top, x, plot.Bottom);
                     if (t == 0)
                         g.DrawString("now", Font, muted, plot.Right + 2 * s, plot.Bottom + 4 * s, far);
-                    else
-                        g.DrawString(inSeconds ? $"−{t} s" : $"−{t / 60} min", Font, muted, x, plot.Bottom + 4 * s, centered);
+                    else if (x - plot.Left > 12 * s)
+                        g.DrawString(TimeSpanChoices.Label(t, step), Font, muted, x, plot.Bottom + 4 * s, centered);
                 }
                 int ticks = (int)Math.Floor(shownMax / tickStep + 0.001);     // those below the top while the scale eases
                 for (int tick = 0; tick <= ticks; tick++)
@@ -717,7 +714,10 @@ namespace ProcessStreamgraph
             float s = DpiScale;
             long sample = firstSample + hoverSample;
             string value = Format.Rate(ValueOf(layer, sample));
-            string when = "  at " + monitor.SampleTime(sample).ToString("T");
+            ISampleSource from = source ?? monitor.Fine;
+            DateTime moment = from.Time(sample);
+            string when = "  at " + moment.ToString(moment.Date == DateTime.Today ? "T" : "g") +
+                          (from.BucketSeconds > 0 ? ", averaged over " + TimeSpanChoices.Text((int)from.BucketSeconds) : "");
             string about = string.IsNullOrEmpty(layer.About) ? "" : "  " + (layer.About.Length <= 60 ? layer.About : layer.About.Substring(0, 59) + "…");
             string detail = layer.Detail ?? "";
 
